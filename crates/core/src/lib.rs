@@ -149,5 +149,10 @@ mod tests {
         assert_eq!(r.columns, ["a", "b"]);
         assert_eq!(r.rows, vec![vec![Some("1".into()), None]]);
         assert!(s.schemas().await.unwrap().contains(&"public".to_string()));
+        for t in s.tables("public").await.unwrap() {
+            assert!(!s.columns("public", &t).await.unwrap().is_empty());
+        }
+        let err = s.run("SELECT * FROM no_such_table_xyz").await.unwrap_err();
+        assert!(err.to_string().contains("no_such_table_xyz"), "{err}");
     }
 }
