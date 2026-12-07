@@ -10,6 +10,7 @@ pub enum Cmd {
     Connect(Box<Config>),
     Disconnect,
     Schemas,
+    Databases,
     /// Tab id + SQL; the reply is routed back to that tab.
     Run(u64, String),
     Tables(String),
@@ -111,6 +112,7 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
             )
         }
         Cmd::Schemas => Reply::Schemas(s.schemas().await?),
+        Cmd::Databases => Reply::Databases(s.databases().await?),
         Cmd::Tables(schema) => {
             let t = s.tables(&schema).await?;
             Reply::Tables(schema, t)

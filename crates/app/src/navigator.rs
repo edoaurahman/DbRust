@@ -15,6 +15,19 @@ pub enum Nav {
     Open(String, String),
     Select(String, String),
     SwitchDb(String),
+    EditConnection,
+    Disconnect,
+    Refresh,
+    RefreshSchema(String),
+    RefreshTable(String, String),
+}
+
+/// Context-menu item that pushes `nav` and closes the menu.
+fn item(ui: &mut egui::Ui, label: &str, out: &mut Vec<Nav>, nav: impl FnOnce() -> Nav) {
+    if ui.button(label).clicked() {
+        out.push(nav());
+        ui.close();
+    }
 }
 
 pub struct Tree<'a> {
@@ -28,7 +41,7 @@ pub struct Tree<'a> {
 /// Connection > [Databases > db >] Schemas > schema > Tables/Views > relation > columns.
 pub fn show(ui: &mut egui::Ui, tree: &Tree) -> Vec<Nav> {
     let mut out = Vec::new();
-    CollapsingHeader::new(format!("🗄 {}", tree.root))
+    let r = CollapsingHeader::new(format!("🗄 {}", tree.root))
         .default_open(true)
         .show(ui, |ui| match tree.databases {
             Some(dbs) => {
@@ -38,10 +51,20 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree) -> Vec<Nav> {
                         for db in dbs {
                             database_node(ui, db, tree, &mut out);
                         }
-                    });
+                    })
+                    .header_response
+                    .context_menu(|ui| item(ui, "⟳ Refresh", &mut out, || Nav::Refresh));
             }
             None => schemas_node(ui, tree.schemas, &mut out),
         });
+    r.header_response.context_menu(|ui| {
+        item(ui, "✏ Edit Connection…", &mut out, || {
+            Nav::EditConnection
+        });
+        item(ui, "⟳ Refresh", &mut out, || Nav::Refresh);
+        ui.separator();
+        item(ui, "⏏ Disconnect", &mut out, || Nav::Disconnect);
+    });
     out
 }
 
@@ -51,7 +74,12 @@ fn database_node(ui: &mut egui::Ui, db: &str, tree: &Tree, out: &mut Vec<Nav>) {
         CollapsingHeader::new(egui::RichText::new(format!("🛢 {db}")).strong())
             .id_salt(("db", db))
             .default_open(true)
-            .show(ui, |ui| schemas_node(ui, tree.schemas, out));
+            .show(ui, |ui| schemas_node(ui, tree.schemas, out))
+            .header_response
+            .context_menu(|ui| {
+                item(ui, "✏ Edit Connection…", out, || Nav::EditConnection);
+                item(ui, "⟳ Refresh", out, || Nav::Refresh);
+            });
         return;
     }
     let r = ui
@@ -60,6 +88,7 @@ fn database_node(ui: &mut egui::Ui, db: &str, tree: &Tree, out: &mut Vec<Nav>) {
     if r.clicked() {
         out.push(Nav::SwitchDb(db.to_owned()));
     }
+    r.context_menu(|ui| item(ui, "⚡ Connect", out, || Nav::SwitchDb(db.to_owned())));
 }
 
 fn schemas_node(ui: &mut egui::Ui, schemas: &BTreeMap<String, Schema>, out: &mut Vec<Nav>) {
@@ -95,6 +124,11 @@ fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, out: &mut Vec<Nav
     if r.body_returned.is_some() && schema.tables.is_none() {
         out.push(Nav::Tables(name.to_owned()));
     }
+    r.header_response.context_menu(|ui| {
+        item(ui, "⟳ Refresh", out, || {
+            Nav::RefreshSchema(name.to_owned())
+        });
+    });
 }
 
 fn relation_node(
@@ -129,15 +163,18 @@ fn relation_node(
         out.push(Nav::Open(s, t));
     }
     header.context_menu(|ui| {
-        if ui.button("Open").clicked() {
+        item(ui, "▦ Open", out, || {
             let (s, t) = key();
-            out.push(Nav::Open(s, t));
-            ui.close();
-        }
-        if ui.button("Generate SELECT").clicked() {
+            Nav::Open(s, t)
+        });
+        item(ui, "📝 Generate SELECT", out, || {
             let (s, t) = key();
-            out.push(Nav::Select(s, t));
-            ui.close();
-        }
+            Nav::Select(s, t)
+        });
+        ui.separator();
+        item(ui, "⟳ Refresh", out, || {
+            let (s, t) = key();
+            Nav::RefreshTable(s, t)
+        });
     });
 }

@@ -83,6 +83,7 @@ impl App {
     fn refresh(&mut self) {
         self.reset_tree();
         self.worker.send(Cmd::Schemas);
+        self.worker.send(Cmd::Databases);
     }
 
     fn reset_tree(&mut self) {
@@ -270,6 +271,24 @@ impl App {
                 Nav::SwitchDb(db) => {
                     self.profile.dbname = db;
                     self.connect();
+                }
+                Nav::EditConnection => self.show_connect = true,
+                Nav::Disconnect => self.disconnect(),
+                Nav::Refresh => self.refresh(),
+                Nav::RefreshSchema(s) => {
+                    self.schemas.insert(s.clone(), Schema::default());
+                    let prefix = format!("{s}.");
+                    self.requested
+                        .retain(|k| *k != s && !k.starts_with(&prefix));
+                    self.request(s.clone(), Cmd::Tables(s));
+                }
+                Nav::RefreshTable(s, t) => {
+                    let key = format!("{s}.{t}");
+                    if let Some(schema) = self.schemas.get_mut(&s) {
+                        schema.columns.remove(&t);
+                    }
+                    self.requested.remove(&key);
+                    self.request(key, Cmd::Columns(s, t));
                 }
                 Nav::Tables(s) => self.request(s.clone(), Cmd::Tables(s)),
                 Nav::Columns(s, t) => self.request(format!("{s}.{t}"), Cmd::Columns(s, t)),
