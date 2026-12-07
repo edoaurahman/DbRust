@@ -1,0 +1,12 @@
+[package]
+name = "dbrust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dbrust-core = { version = "0.1.0", path = "../core" }
+eframe = { version = "0.38.0", features = ["persistence"] }
+egui_extras = "0.38.0"
+keyring = "4.2.0"
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
