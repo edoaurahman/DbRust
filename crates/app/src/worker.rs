@@ -1,21 +1,26 @@
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use dbrust_core::{Column, Config, QueryResult, Session};
+use dbrust_core::{Column, Config, QueryResult, Relation, Session};
 use eframe::egui;
+
+pub type RunResult = Result<(QueryResult, Duration), String>;
 
 pub enum Cmd {
     Connect(Box<Config>),
-    Run(String),
+    Disconnect,
+    Schemas,
+    /// Tab id + SQL; the reply is routed back to that tab.
+    Run(u64, String),
     Tables(String),
     Columns(String, String),
 }
 
 pub enum Reply {
-    Connected(Vec<String>),
-    Tables(String, Vec<String>),
+    Schemas(Vec<String>),
+    Tables(String, Vec<Relation>),
     Columns(String, String, Vec<Column>),
-    Result(QueryResult, Duration),
+    Result(u64, RunResult),
     Error(String),
 }
 
@@ -53,28 +58,36 @@ async fn serve(
     };
     let mut session: Option<Arc<Session>> = None;
     while let Some(cmd) = cmd_rx.recv().await {
-        if let Cmd::Connect(config) = cmd {
-            match connect(&config).await {
-                Ok((s, schemas)) => {
-                    session = Some(Arc::new(s));
-                    reply(Reply::Connected(schemas));
+        match cmd {
+            Cmd::Connect(config) => {
+                session = None;
+                match connect(&config).await {
+                    Ok((s, schemas)) => {
+                        session = Some(Arc::new(s));
+                        reply(Reply::Schemas(schemas));
+                    }
+                    Err(e) => reply(Reply::Error(e.to_string())),
                 }
-                Err(e) => reply(Reply::Error(e.to_string())),
             }
-            continue;
+            Cmd::Disconnect => session = None,
+            cmd => {
+                let Some(s) = session.clone() else {
+                    reply(match cmd {
+                        Cmd::Run(id, _) => Reply::Result(id, Err("Not connected".into())),
+                        _ => Reply::Error("Not connected".into()),
+                    });
+                    continue;
+                };
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    reply(
+                        handle(&s, cmd)
+                            .await
+                            .unwrap_or_else(|e| Reply::Error(e.to_string())),
+                    );
+                });
+            }
         }
-        let Some(s) = session.clone() else {
-            reply(Reply::Error("Not connected".into()));
-            continue;
-        };
-        let reply = reply.clone();
-        tokio::spawn(async move {
-            reply(
-                handle(&s, cmd)
-                    .await
-                    .unwrap_or_else(|e| Reply::Error(e.to_string())),
-            );
-        });
     }
 }
 
@@ -86,11 +99,15 @@ async fn connect(config: &Config) -> dbrust_core::Result<(Session, Vec<String>)>
 
 async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
     Ok(match cmd {
-        Cmd::Run(sql) => {
+        Cmd::Run(id, sql) => {
             let start = Instant::now();
-            let r = s.run(&sql).await?;
-            Reply::Result(r, start.elapsed())
+            let r = s.run(&sql).await;
+            Reply::Result(
+                id,
+                r.map(|r| (r, start.elapsed())).map_err(|e| e.to_string()),
+            )
         }
+        Cmd::Schemas => Reply::Schemas(s.schemas().await?),
         Cmd::Tables(schema) => {
             let t = s.tables(&schema).await?;
             Reply::Tables(schema, t)
@@ -99,6 +116,6 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
             let c = s.columns(&schema, &table).await?;
             Reply::Columns(schema, table, c)
         }
-        Cmd::Connect(_) => unreachable!("handled in serve"),
+        Cmd::Connect(_) | Cmd::Disconnect => unreachable!("handled in serve"),
     })
 }

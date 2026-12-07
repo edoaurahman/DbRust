@@ -29,6 +29,12 @@ pub struct Column {
     pub nullable: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct Relation {
+    pub name: String,
+    pub view: bool,
+}
+
 pub struct Session {
     client: Client,
 }
@@ -87,13 +93,23 @@ impl Session {
     }
 
     /// Tables, views, materialized views and foreign tables in a schema.
-    pub async fn tables(&self, schema: &str) -> Result<Vec<String>> {
-        self.strings(
-            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = $1 AND c.relkind IN ('r','v','m','f','p') ORDER BY 1",
-            &[&schema],
-        )
-        .await
+    pub async fn tables(&self, schema: &str) -> Result<Vec<Relation>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT c.relname, c.relkind IN ('v','m') FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r','v','m','f','p') ORDER BY 1",
+                &[&schema],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Relation {
+                name: r.get(0),
+                view: r.get(1),
+            })
+            .collect())
     }
 
     pub async fn columns(&self, schema: &str, table: &str) -> Result<Vec<Column>> {
@@ -150,7 +166,7 @@ mod tests {
         assert_eq!(r.rows, vec![vec![Some("1".into()), None]]);
         assert!(s.schemas().await.unwrap().contains(&"public".to_string()));
         for t in s.tables("public").await.unwrap() {
-            assert!(!s.columns("public", &t).await.unwrap().is_empty());
+            assert!(!s.columns("public", &t.name).await.unwrap().is_empty());
         }
         let err = s.run("SELECT * FROM no_such_table_xyz").await.unwrap_err();
         assert!(err.to_string().contains("no_such_table_xyz"), "{err}");
