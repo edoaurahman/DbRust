@@ -23,6 +23,7 @@ struct App {
     connected: bool,
     connecting: bool,
     schemas: BTreeMap<String, Schema>,
+    databases: Vec<String>,
     /// Metadata already requested, so the tree doesn't re-ask every frame.
     requested: HashSet<String>,
     tabs: Vec<Tab>,
@@ -50,6 +51,7 @@ impl App {
             connected: false,
             connecting: false,
             schemas: BTreeMap::new(),
+            databases: Vec::new(),
             requested: HashSet::new(),
             tabs: vec![Tab::new(1, Kind::Sql("SELECT version();".into()))],
             active: 0,
@@ -147,6 +149,7 @@ impl App {
                         .map(|s| (s, Schema::default()))
                         .collect();
                 }
+                Reply::Databases(dbs) => self.databases = dbs,
                 Reply::Tables(schema, tables) => {
                     self.schemas.entry(schema).or_default().tables = Some(tables);
                 }
@@ -252,12 +255,22 @@ impl App {
             return;
         }
         let key = self.profile.key();
+        let tree = navigator::Tree {
+            root: &key,
+            active_db: &self.profile.dbname,
+            databases: self.profile.show_all.then_some(self.databases.as_slice()),
+            schemas: &self.schemas,
+        };
         let actions = egui::ScrollArea::both()
             .auto_shrink(false)
-            .show(ui, |ui| navigator::show(ui, &key, &self.schemas))
+            .show(ui, |ui| navigator::show(ui, &tree))
             .inner;
         for nav in actions {
             match nav {
+                Nav::SwitchDb(db) => {
+                    self.profile.dbname = db;
+                    self.connect();
+                }
                 Nav::Tables(s) => self.request(s.clone(), Cmd::Tables(s)),
                 Nav::Columns(s, t) => self.request(format!("{s}.{t}"), Cmd::Columns(s, t)),
                 Nav::Open(s, t) => self.open_table(s, t),

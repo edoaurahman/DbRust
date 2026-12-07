@@ -83,6 +83,14 @@ impl Session {
         Ok(result)
     }
 
+    pub async fn databases(&self) -> Result<Vec<String>> {
+        self.strings(
+            "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1",
+            &[],
+        )
+        .await
+    }
+
     pub async fn schemas(&self) -> Result<Vec<String>> {
         self.strings(
             "SELECT nspname FROM pg_namespace \
@@ -165,6 +173,7 @@ mod tests {
         assert_eq!(r.columns, ["a", "b"]);
         assert_eq!(r.rows, vec![vec![Some("1".into()), None]]);
         assert!(s.schemas().await.unwrap().contains(&"public".to_string()));
+        assert!(!s.databases().await.unwrap().is_empty());
         for t in s.tables("public").await.unwrap() {
             assert!(!s.columns("public", &t.name).await.unwrap().is_empty());
         }

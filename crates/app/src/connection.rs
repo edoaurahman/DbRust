@@ -10,6 +10,8 @@ pub struct Profile {
     pub user: String,
     pub dbname: String,
     pub save_password: bool,
+    #[serde(default)]
+    pub show_all: bool,
 }
 
 impl Default for Profile {
@@ -20,6 +22,7 @@ impl Default for Profile {
             user: "postgres".into(),
             dbname: "postgres".into(),
             save_password: false,
+            show_all: true,
         }
     }
 }
@@ -86,6 +89,7 @@ pub fn dialog(
                 field(ui, "Username", &mut profile.user, false);
                 field(ui, "Password", password, true);
             });
+        ui.checkbox(&mut profile.show_all, "Show all databases");
         ui.checkbox(&mut profile.save_password, "Save password (OS keyring)");
         ui.separator();
         ui.horizontal(|ui| {

@@ -18,6 +18,7 @@ pub enum Cmd {
 
 pub enum Reply {
     Schemas(Vec<String>),
+    Databases(Vec<String>),
     Tables(String, Vec<Relation>),
     Columns(String, String, Vec<Column>),
     Result(u64, RunResult),
@@ -62,9 +63,10 @@ async fn serve(
             Cmd::Connect(config) => {
                 session = None;
                 match connect(&config).await {
-                    Ok((s, schemas)) => {
+                    Ok((s, schemas, dbs)) => {
                         session = Some(Arc::new(s));
                         reply(Reply::Schemas(schemas));
+                        reply(Reply::Databases(dbs));
                     }
                     Err(e) => reply(Reply::Error(e.to_string())),
                 }
@@ -91,10 +93,11 @@ async fn serve(
     }
 }
 
-async fn connect(config: &Config) -> dbrust_core::Result<(Session, Vec<String>)> {
+async fn connect(config: &Config) -> dbrust_core::Result<(Session, Vec<String>, Vec<String>)> {
     let s = dbrust_core::connect(config).await?;
     let schemas = s.schemas().await?;
-    Ok((s, schemas))
+    let dbs = s.databases().await?;
+    Ok((s, schemas, dbs))
 }
 
 async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {

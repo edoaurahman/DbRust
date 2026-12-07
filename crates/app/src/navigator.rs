@@ -14,23 +14,62 @@ pub enum Nav {
     Columns(String, String),
     Open(String, String),
     Select(String, String),
+    SwitchDb(String),
 }
 
-/// Connection > Schemas > schema > Tables/Views > relation > columns.
-pub fn show(ui: &mut egui::Ui, root: &str, schemas: &BTreeMap<String, Schema>) -> Vec<Nav> {
+pub struct Tree<'a> {
+    pub root: &'a str,
+    pub active_db: &'a str,
+    /// `Some` when "Show all databases" is on.
+    pub databases: Option<&'a [String]>,
+    pub schemas: &'a BTreeMap<String, Schema>,
+}
+
+/// Connection > [Databases > db >] Schemas > schema > Tables/Views > relation > columns.
+pub fn show(ui: &mut egui::Ui, tree: &Tree) -> Vec<Nav> {
     let mut out = Vec::new();
-    CollapsingHeader::new(format!("🗄 {root}"))
+    CollapsingHeader::new(format!("🗄 {}", tree.root))
         .default_open(true)
-        .show(ui, |ui| {
-            CollapsingHeader::new("📂 Schemas")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (name, schema) in schemas {
-                        schema_node(ui, name, schema, &mut out);
-                    }
-                });
+        .show(ui, |ui| match tree.databases {
+            Some(dbs) => {
+                CollapsingHeader::new(format!("📂 Databases ({})", dbs.len()))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for db in dbs {
+                            database_node(ui, db, tree, &mut out);
+                        }
+                    });
+            }
+            None => schemas_node(ui, tree.schemas, &mut out),
         });
     out
+}
+
+/// Only the active database is browsable; picking another one reconnects to it.
+fn database_node(ui: &mut egui::Ui, db: &str, tree: &Tree, out: &mut Vec<Nav>) {
+    if db == tree.active_db {
+        CollapsingHeader::new(egui::RichText::new(format!("🛢 {db}")).strong())
+            .id_salt(("db", db))
+            .default_open(true)
+            .show(ui, |ui| schemas_node(ui, tree.schemas, out));
+        return;
+    }
+    let r = ui
+        .selectable_label(false, format!("    🛢 {db}"))
+        .on_hover_text("Click to connect to this database");
+    if r.clicked() {
+        out.push(Nav::SwitchDb(db.to_owned()));
+    }
+}
+
+fn schemas_node(ui: &mut egui::Ui, schemas: &BTreeMap<String, Schema>, out: &mut Vec<Nav>) {
+    CollapsingHeader::new("📂 Schemas")
+        .default_open(true)
+        .show(ui, |ui| {
+            for (name, schema) in schemas {
+                schema_node(ui, name, schema, out);
+            }
+        });
 }
 
 fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, out: &mut Vec<Nav>) {
