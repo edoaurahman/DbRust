@@ -39,5 +39,10 @@ DBRUST_TEST_PG_USER=postgres cargo test    # + live server test
 ## Not yet
 TLS (Postgres/ClickHouse/Redis), inline editing, export.
 
+## Release
+```sh
+scripts/release.sh 0.1.1   # bump, tag, push to GitHub, update AUR (DRY_RUN=1 to rehearse)
+```
+
 ## License
 MIT
