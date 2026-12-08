@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appearance;
+mod complete;
 mod connection;
+mod er;
 mod grid;
 mod navigator;
 mod tabs;
@@ -8,24 +11,84 @@ mod worker;
 
 use std::collections::{BTreeMap, HashSet};
 
-use connection::Profile;
-use dbrust_core::quote_ident;
+use connection::{DbeaverConn, DialogAction, Profile, import_dbeaver_dialog};
 use eframe::egui;
 use navigator::{Nav, Schema};
 use tabs::{Action, Kind, Tab};
-use worker::{Cmd, Reply, Worker};
+use worker::{Cmd, ConnId, Reply, Worker};
 
-struct App {
-    worker: Worker,
+/// Reserved id for "Test Connection" replies; real connections start at 1.
+const TEST_CONN: ConnId = 0;
+const WORKSPACE_KEY: &str = "workspace";
+
+/// One entry in the Database Navigator.
+struct Conn {
+    id: ConnId,
     profile: Profile,
     password: String,
-    show_connect: bool,
     connected: bool,
     connecting: bool,
     schemas: BTreeMap<String, Schema>,
     databases: Vec<String>,
     /// Metadata already requested, so the tree doesn't re-ask every frame.
     requested: HashSet<String>,
+}
+
+impl Conn {
+    fn new(id: ConnId, profile: Profile) -> Self {
+        let password = if profile.save_password {
+            profile.load_password()
+        } else {
+            String::new()
+        };
+        Self {
+            id,
+            profile,
+            password,
+            connected: false,
+            connecting: false,
+            schemas: BTreeMap::new(),
+            databases: Vec::new(),
+            requested: HashSet::new(),
+        }
+    }
+
+    fn reset_tree(&mut self) {
+        self.schemas.clear();
+        self.requested.clear();
+    }
+}
+
+/// Connection dialog state: edits a copy, applied on Connect.
+struct Edit {
+    /// `None` = new connection.
+    conn: Option<ConnId>,
+    profile: Profile,
+    password: String,
+    /// Test Connection result; `Some(None)` while running.
+    test: Option<Option<Result<String, String>>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Workspace {
+    /// Profile + "was connected" (reconnect on startup).
+    conns: Vec<(Profile, bool)>,
+    /// Index into `conns` + content.
+    tabs: Vec<(Option<usize>, Kind)>,
+    active: usize,
+}
+
+struct App {
+    worker: Worker,
+    conns: Vec<Conn>,
+    next_conn: ConnId,
+    edit: Option<Edit>,
+    /// `Some` while the Import from DBeaver dialog is open; holds the scanned
+    /// connections plus per-row selection so clicks survive across frames.
+    import_dbeaver: Option<(Vec<DbeaverConn>, Vec<bool>)>,
+    import_list: Vec<Profile>,
+    appearance: appearance::Appearance,
+    settings_open: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -34,73 +97,159 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
-        let profile: Profile = cc
+        let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
+        let mut ws: Workspace = cc
             .storage
-            .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
+            .and_then(|s| eframe::get_value(s, WORKSPACE_KEY))
             .unwrap_or_default();
-        let password = if profile.save_password {
-            profile.load_password()
-        } else {
-            String::new()
-        };
-        Self {
+        // Migrate the old single-profile format.
+        if ws.conns.is_empty()
+            && let Some(p) = cc
+                .storage
+                .and_then(|s| eframe::get_value::<Profile>(s, eframe::APP_KEY))
+        {
+            let connected = get("connected").is_some_and(|v| v == "true");
+            ws.conns.push((p, connected));
+            let kinds: Vec<Kind> = cc
+                .storage
+                .and_then(|s| eframe::get_value(s, "tabs"))
+                .unwrap_or_default();
+            ws.tabs = kinds.into_iter().map(|k| (Some(0), k)).collect();
+        }
+        let mut app = Self {
             worker: Worker::spawn(cc.egui_ctx.clone()),
-            profile,
-            password,
-            show_connect: true,
-            connected: false,
-            connecting: false,
-            schemas: BTreeMap::new(),
-            databases: Vec::new(),
-            requested: HashSet::new(),
-            tabs: vec![Tab::new(1, Kind::Sql("SELECT version();".into()))],
+            conns: Vec::new(),
+            next_conn: 1,
+            edit: None,
+            import_dbeaver: None,
+            import_list: Vec::new(),
+            appearance: Default::default(),
+            settings_open: false,
+            tabs: Vec::new(),
             active: 0,
-            next_id: 2,
-            status: "Disconnected".into(),
+            next_id: 1,
+            status: String::new(),
+        };
+        app.appearance = cc.storage.and_then(|s| eframe::get_value(s, appearance::KEY)).unwrap_or_default();
+        app.appearance.apply(&cc.egui_ctx);
+        let mut reconnect = Vec::new();
+        for (p, connected) in ws.conns {
+            let id = app.add_conn(p);
+            if connected {
+                reconnect.push(id);
+            }
+        }
+        let ids: Vec<ConnId> = app.conns.iter().map(|c| c.id).collect();
+        for (i, kind) in ws.tabs {
+            let conn = i.and_then(|i| ids.get(i).copied()).unwrap_or(TEST_CONN);
+            app.add_tab(conn, kind);
+        }
+        if app.tabs.is_empty() {
+            app.add_tab(ids.first().copied().unwrap_or(TEST_CONN), Kind::Sql(String::new()));
+        }
+        app.active = ws.active.min(app.tabs.len() - 1);
+        // DBeaver-like: reopen where we left off.
+        for id in reconnect {
+            app.connect(id);
+        }
+        if app.conns.is_empty() {
+            app.new_connection();
+        }
+        app
+    }
+
+    fn add_conn(&mut self, p: Profile) -> ConnId {
+        let id = self.next_conn;
+        self.next_conn += 1;
+        self.conns.push(Conn::new(id, p));
+        id
+    }
+
+    fn conn(&self, id: ConnId) -> Option<&Conn> {
+        self.conns.iter().find(|c| c.id == id)
+    }
+
+    fn conn_mut(&mut self, id: ConnId) -> Option<&mut Conn> {
+        self.conns.iter_mut().find(|c| c.id == id)
+    }
+
+    fn new_connection(&mut self) {
+        self.edit = Some(Edit {
+            conn: None,
+            profile: Profile::default(),
+            password: String::new(),
+            test: None,
+        });
+    }
+
+    fn edit_connection(&mut self, id: ConnId) {
+        if let Some(c) = self.conn(id) {
+            self.edit = Some(Edit {
+                conn: Some(id),
+                profile: c.profile.clone(),
+                password: c.password.clone(),
+                test: None,
+            });
         }
     }
 
-    fn connect(&mut self) {
-        if let Err(e) = self.profile.store_password(&self.password) {
+    fn connect(&mut self, id: ConnId) {
+        let Some(c) = self.conns.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
+        if let Err(e) = c.profile.store_password(&c.password) {
             self.status = format!("Keyring: {e}");
         }
-        self.reset_tree();
-        self.connected = false;
-        self.connecting = true;
-        self.show_connect = false;
-        self.status = format!("Connecting to {}…", self.profile.key());
-        self.worker
-            .send(Cmd::Connect(Box::new(self.profile.config(&self.password))));
+        c.reset_tree();
+        c.connected = false;
+        c.connecting = true;
+        self.status = format!("Connecting to {}…", c.profile.title());
+        let cfg = Box::new(c.profile.config(&c.password));
+        self.worker.send(id, Cmd::Connect(cfg));
     }
 
-    fn disconnect(&mut self) {
-        self.worker.send(Cmd::Disconnect);
-        self.reset_tree();
-        self.connected = false;
-        self.status = "Disconnected".into();
-    }
-
-    fn refresh(&mut self) {
-        self.reset_tree();
-        self.worker.send(Cmd::Schemas);
-        self.worker.send(Cmd::Databases);
-    }
-
-    fn reset_tree(&mut self) {
-        self.schemas.clear();
-        self.requested.clear();
-    }
-
-    fn request(&mut self, key: String, cmd: Cmd) {
-        if self.requested.insert(key) {
-            self.worker.send(cmd);
+    fn disconnect(&mut self, id: ConnId) {
+        self.worker.send(id, Cmd::Disconnect);
+        if let Some(c) = self.conn_mut(id) {
+            c.reset_tree();
+            c.connected = false;
+            c.connecting = false;
         }
     }
 
-    fn add_tab(&mut self, kind: Kind) {
-        self.tabs.push(Tab::new(self.next_id, kind));
+    fn delete(&mut self, id: ConnId) {
+        self.disconnect(id);
+        self.conns.retain(|c| c.id != id);
+        // Orphaned editors stay open; user can rebind them via the tab's connection picker.
+        for t in self.tabs.iter_mut().filter(|t| t.conn == id) {
+            t.conn = TEST_CONN;
+        }
+    }
+
+    fn refresh(&mut self, id: ConnId) {
+        if let Some(c) = self.conn_mut(id) {
+            c.reset_tree();
+        }
+        self.worker.send(id, Cmd::Schemas);
+        self.worker.send(id, Cmd::Databases);
+    }
+
+    fn request(&mut self, id: ConnId, key: String, cmd: Cmd) {
+        if self.conn_mut(id).is_some_and(|c| c.requested.insert(key)) {
+            self.worker.send(id, cmd);
+        }
+    }
+
+    fn add_tab(&mut self, conn: ConnId, kind: Kind) {
+        self.tabs.push(Tab::new(self.next_id, conn, kind));
         self.next_id += 1;
         self.active = self.tabs.len() - 1;
+    }
+
+    /// New script bound to the active tab's connection (DBeaver behaviour).
+    fn new_script(&mut self) {
+        let conn = self.tabs.get(self.active).map_or(TEST_CONN, |t| t.conn);
+        self.add_tab(conn, Kind::Sql(String::new()));
     }
 
     fn close_tab(&mut self, i: usize) {
@@ -109,68 +258,97 @@ impl App {
             self.active = self.active.saturating_sub(1);
         }
         if self.tabs.is_empty() {
-            self.add_tab(Kind::Sql(String::new()));
+            let conn = self.conns.first().map_or(TEST_CONN, |c| c.id);
+            self.add_tab(conn, Kind::Sql(String::new()));
         }
     }
 
-    fn open_table(&mut self, schema: String, table: String) {
-        if let Some(i) = self.tabs.iter().position(|t| t.is_table(&schema, &table)) {
+    fn open_table(&mut self, conn: ConnId, schema: String, table: String) {
+        if let Some(i) = self.tabs.iter().position(|t| t.is_table(conn, &schema, &table)) {
             self.active = i;
             return;
         }
-        self.add_tab(Kind::Table {
-            schema,
-            table,
-            data: true,
-            offset: 0,
-        });
+        self.add_tab(
+            conn,
+            Kind::Table {
+                schema,
+                table,
+                data: true,
+                offset: 0,
+            },
+        );
         self.execute();
     }
 
     fn execute(&mut self) {
+        let tab = &self.tabs[self.active];
+        let Some(driver) = self.conn(tab.conn).filter(|c| c.connected).map(|c| c.profile.driver) else {
+            return;
+        };
         let tab = &mut self.tabs[self.active];
-        if !self.connected || tab.out.busy {
+        if tab.out.busy {
             return;
         }
-        if let Some(sql) = tab.query() {
+        if let Some(sql) = tab.query(driver) {
             tab.out.busy = true;
-            self.worker.send(Cmd::Run(tab.id, sql));
+            self.worker.send(tab.conn, Cmd::Run(tab.id, sql));
         }
     }
 
     fn poll(&mut self) {
-        while let Ok(reply) = self.worker.rx.try_recv() {
-            match reply {
-                Reply::Schemas(schemas) => {
-                    self.connected = true;
-                    self.connecting = false;
-                    self.status = format!("Connected to {}", self.profile.key());
-                    self.schemas = schemas
-                        .into_iter()
-                        .map(|s| (s, Schema::default()))
-                        .collect();
+        while let Ok((id, reply)) = self.worker.rx.try_recv() {
+            if let Reply::Test(r) = reply {
+                if let Some(e) = &mut self.edit {
+                    e.test = Some(Some(r));
                 }
-                Reply::Databases(dbs) => self.databases = dbs,
-                Reply::Tables(schema, tables) => {
-                    self.schemas.entry(schema).or_default().tables = Some(tables);
-                }
-                Reply::Columns(schema, table, cols) => {
-                    self.schemas
-                        .entry(schema)
-                        .or_default()
-                        .columns
-                        .insert(table, cols);
-                }
-                Reply::Result(id, r) => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.out.finish(r);
+                continue;
+            }
+            if let Reply::Er(tab, r) = reply {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    match r {
+                        Ok(tables) => t.er.set(tables),
+                        Err(e) => (t.er.error, t.er.loading) = (Some(e), false),
                     }
                 }
-                Reply::Error(e) => {
-                    self.show_connect |= self.connecting;
-                    self.connecting = false;
-                    self.status = format!("Error: {e}");
+                continue;
+            }
+            if let Reply::Result(tab, r) = reply {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.out.finish(r);
                 }
+                continue;
+            }
+            let Some(c) = self.conns.iter_mut().find(|c| c.id == id) else {
+                continue;
+            };
+            match reply {
+                Reply::Connected => {
+                    c.connected = true;
+                    c.connecting = false;
+                    self.status = format!("Connected to {}", c.profile.title());
+                }
+                Reply::Schemas(schemas) => {
+                    c.schemas = schemas.into_iter().map(|s| (s, Schema::default())).collect();
+                }
+                Reply::Databases(dbs) => c.databases = dbs,
+                Reply::Tables(schema, tables) => {
+                    c.schemas.entry(schema).or_default().tables = Some(tables);
+                }
+                Reply::Columns(schema, table, cols) => {
+                    c.schemas.entry(schema).or_default().columns.insert(table, cols);
+                }
+                Reply::Error(e) => {
+                    let failed = c.connecting;
+                    c.connecting = false;
+                    self.status = format!("{}: {e}", c.profile.title());
+                    if failed {
+                        self.edit_connection(id);
+                        if let Some(ed) = &mut self.edit {
+                            ed.test = Some(Some(Err(e)));
+                        }
+                    }
+                }
+                Reply::Result(..) | Reply::Er(..) | Reply::Test(_) => unreachable!("handled above"),
             }
         }
     }
@@ -186,24 +364,22 @@ impl App {
             self.execute();
         }
         if new {
-            self.add_tab(Kind::Sql(String::new()));
+            self.new_script();
         }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("🔌 New Connection").clicked() {
-                self.show_connect = true;
+                self.new_connection();
             }
-            if self.connected {
-                if ui.button("⏏ Disconnect").clicked() {
-                    self.disconnect();
-                }
-            } else if ui
-                .add_enabled(!self.connecting, egui::Button::new("⚡ Connect"))
-                .clicked()
-            {
-                self.connect();
+            if ui.button("📥 Import DBeaver").clicked() {
+                let items = connection::dbeaver_connections();
+                let selected = vec![false; items.len()];
+                self.import_dbeaver = Some((items, selected));
+            }
+            if ui.button("⚙ Appearance").clicked() {
+                self.settings_open = !self.settings_open;
             }
             ui.separator();
             if ui
@@ -211,9 +387,28 @@ impl App {
                 .on_hover_text("New script (Ctrl+])")
                 .clicked()
             {
-                self.add_tab(Kind::Sql(String::new()));
+                self.new_script();
             }
-            let can_run = self.connected && !self.tabs[self.active].out.busy;
+            // Active datasource picker, like DBeaver's toolbar combo.
+            let tab = &self.tabs[self.active];
+            let cur = self.conn(tab.conn).map_or("🗄 <N/A>".into(), |c| format!("{} {}", c.profile.driver.icon(), c.profile.title()));
+            let mut pick = tab.conn;
+            egui::ComboBox::from_id_salt("datasource")
+                .selected_text(cur)
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for c in &self.conns {
+                        ui.selectable_value(&mut pick, c.id, format!("{} {}", c.profile.driver.icon(), c.profile.title()));
+                    }
+                });
+            if pick != self.tabs[self.active].conn {
+                self.tabs[self.active].conn = pick;
+                if self.conn(pick).is_some_and(|c| !c.connected && !c.connecting) {
+                    self.connect(pick);
+                }
+            }
+            let tab = &self.tabs[self.active];
+            let can_run = self.conn(tab.conn).is_some_and(|c| c.connected) && !tab.out.busy;
             if ui
                 .add_enabled(can_run, egui::Button::new("▶ Execute"))
                 .on_hover_text("Ctrl+Enter")
@@ -221,20 +416,15 @@ impl App {
             {
                 self.execute();
             }
-            if ui
-                .add_enabled(self.connected, egui::Button::new("⟳ Refresh"))
-                .clicked()
-            {
-                self.refresh();
-            }
         });
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let (color, text) = match (self.connected, self.connecting) {
-                (true, _) => (egui::Color32::from_rgb(80, 200, 120), self.profile.key()),
-                (_, true) => (egui::Color32::from_rgb(230, 180, 60), "Connecting…".into()),
+            let c = self.conn(self.tabs[self.active].conn);
+            let (color, text) = match c {
+                Some(c) if c.connected => (egui::Color32::from_rgb(80, 200, 120), c.profile.title()),
+                Some(c) if c.connecting => (egui::Color32::from_rgb(230, 180, 60), "Connecting…".into()),
                 _ => (egui::Color32::GRAY, "No connection".into()),
             };
             ui.colored_label(color, "●");
@@ -245,75 +435,110 @@ impl App {
     }
 
     fn navigator(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Database Navigator");
+        ui.horizontal(|ui| {
+            ui.strong("Database Navigator");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("➕").on_hover_text("New Connection").clicked() {
+                    self.new_connection();
+                }
+            });
+        });
         ui.separator();
-        if !self.connected {
-            if self.connecting {
-                ui.spinner();
-            } else if ui.button("Connect…").clicked() {
-                self.show_connect = true;
-            }
-            return;
-        }
-        let key = self.profile.key();
-        let tree = navigator::Tree {
-            root: &key,
-            active_db: &self.profile.dbname,
-            databases: self.profile.show_all.then_some(self.databases.as_slice()),
-            schemas: &self.schemas,
-        };
-        let actions = egui::ScrollArea::both()
+        let actions: Vec<(ConnId, Vec<Nav>)> = egui::ScrollArea::both()
             .auto_shrink(false)
-            .show(ui, |ui| navigator::show(ui, &tree))
+            .show(ui, |ui| {
+                self.conns
+                    .iter()
+                    .map(|c| {
+                        let (title, hint) = (c.profile.title(), c.profile.key());
+                        let tree = navigator::Tree {
+                            root: &title,
+                            icon: c.profile.driver.icon(),
+                            hint: &hint,
+                            connected: c.connected,
+                            connecting: c.connecting,
+                            active_db: &c.profile.dbname,
+                            databases: c.profile.show_all.then_some(c.databases.as_slice()),
+                            schemas: &c.schemas,
+                        };
+                        (c.id, ui.push_id(c.id, |ui| navigator::show(ui, &tree)).inner)
+                    })
+                    .collect()
+            })
             .inner;
-        for nav in actions {
-            match nav {
-                Nav::SwitchDb(db) => {
-                    self.profile.dbname = db;
-                    self.connect();
+        for (id, navs) in actions {
+            for nav in navs {
+                self.nav(id, nav);
+            }
+        }
+    }
+
+    fn nav(&mut self, id: ConnId, nav: Nav) {
+        match nav {
+            Nav::Connect => self.connect(id),
+            Nav::NewScript => self.add_tab(id, Kind::Sql(String::new())),
+            Nav::SwitchDb(db) => {
+                if let Some(c) = self.conn_mut(id) {
+                    c.profile.dbname = db;
                 }
-                Nav::EditConnection => self.show_connect = true,
-                Nav::Disconnect => self.disconnect(),
-                Nav::Refresh => self.refresh(),
-                Nav::RefreshSchema(s) => {
-                    self.schemas.insert(s.clone(), Schema::default());
+                self.connect(id);
+            }
+            Nav::EditConnection => self.edit_connection(id),
+            Nav::Disconnect => self.disconnect(id),
+            Nav::Delete => self.delete(id),
+            Nav::Refresh => self.refresh(id),
+            Nav::RefreshSchema(s) => {
+                if let Some(c) = self.conn_mut(id) {
+                    c.schemas.insert(s.clone(), Schema::default());
                     let prefix = format!("{s}.");
-                    self.requested
-                        .retain(|k| *k != s && !k.starts_with(&prefix));
-                    self.request(s.clone(), Cmd::Tables(s));
+                    c.requested.retain(|k| *k != s && !k.starts_with(&prefix));
                 }
-                Nav::RefreshTable(s, t) => {
-                    let key = format!("{s}.{t}");
-                    if let Some(schema) = self.schemas.get_mut(&s) {
+                self.request(id, s.clone(), Cmd::Tables(s));
+            }
+            Nav::RefreshTable(s, t) => {
+                let key = format!("{s}.{t}");
+                if let Some(c) = self.conn_mut(id) {
+                    if let Some(schema) = c.schemas.get_mut(&s) {
                         schema.columns.remove(&t);
                     }
-                    self.requested.remove(&key);
-                    self.request(key, Cmd::Columns(s, t));
+                    c.requested.remove(&key);
                 }
-                Nav::Tables(s) => self.request(s.clone(), Cmd::Tables(s)),
-                Nav::Columns(s, t) => self.request(format!("{s}.{t}"), Cmd::Columns(s, t)),
-                Nav::Open(s, t) => self.open_table(s, t),
-                Nav::Select(s, t) => {
-                    let sql = format!(
-                        "SELECT * FROM {}.{} LIMIT 200;",
-                        quote_ident(&s),
-                        quote_ident(&t)
-                    );
-                    self.add_tab(Kind::Sql(sql));
+                self.request(id, key, Cmd::Columns(s, t));
+            }
+            Nav::Tables(s) => self.request(id, s.clone(), Cmd::Tables(s)),
+            Nav::Columns(s, t) => self.request(id, format!("{s}.{t}"), Cmd::Columns(s, t)),
+            Nav::Open(s, t) => self.open_table(id, s, t),
+            Nav::Er(s) => {
+                let open = self.tabs.iter().position(|t| t.conn == id && matches!(&t.kind, Kind::Er(x) if *x == s));
+                match open {
+                    Some(i) => self.active = i,
+                    None => self.add_tab(id, Kind::Er(s)),
                 }
+            }
+            Nav::Select(s, t) => {
+                let driver = self.conn(id).map_or_else(Default::default, |c| c.profile.driver);
+                let sql = dbrust_core::page_query(driver, &s, &t, &BTreeMap::new(), tabs::PAGE, 0);
+                self.add_tab(id, Kind::Sql(sql));
             }
         }
     }
 
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
+        // A lone script can't be closed: closing it would just reopen a fresh Script-N.
+        let closable = self.tabs.len() > 1 || !matches!(self.tabs[0].kind, Kind::Sql(_));
         ui.horizontal_wrapped(|ui| {
             for (i, tab) in self.tabs.iter().enumerate() {
-                let r = ui.selectable_label(i == self.active, tab.label());
+                let conn = self.conn(tab.conn).map_or("<N/A>".into(), |c| c.profile.title());
+                let r = ui
+                    .selectable_label(i == self.active, tab.label())
+                    .on_hover_text(conn);
                 if r.clicked() {
                     self.active = i;
                 }
-                if ui.small_button("×").on_hover_text("Close").clicked() || r.middle_clicked() {
+                if closable
+                    && (ui.small_button("×").on_hover_text("Close").clicked() || r.middle_clicked())
+                {
                     close = Some(i);
                 }
                 ui.separator();
@@ -328,39 +553,146 @@ impl App {
         self.tab_strip(ui);
         ui.separator();
         let tab = &mut self.tabs[self.active];
+        let conn = tab.conn;
+        let empty = BTreeMap::new();
+        let schemas = self.conns.iter().find(|c| c.id == conn).map_or(&empty, |c| &c.schemas);
         let cols = match &tab.kind {
-            Kind::Table { schema, table, .. } => {
-                self.schemas.get(schema).and_then(|s| s.columns.get(table))
-            }
-            Kind::Sql(_) => None,
+            Kind::Table { schema, table, .. } => schemas.get(schema).and_then(|s| s.columns.get(table)),
+            Kind::Sql(_) | Kind::Er(_) => None,
         };
-        match tab.ui(ui, cols.map(Vec::as_slice)) {
+        match tab.ui(ui, cols.map(Vec::as_slice), schemas) {
             Some(Action::Execute) => self.execute(),
-            Some(Action::Columns(s, t)) => self.request(format!("{s}.{t}"), Cmd::Columns(s, t)),
+            Some(Action::LoadEr(schema)) => {
+                let tab = &mut self.tabs[self.active];
+                tab.er.loading = true;
+                tab.er.error = None;
+                self.worker.send(conn, Cmd::Er(tab.id, schema));
+            }
+            Some(Action::CustomQuery) => {
+                let driver = self.conn(conn).map_or_else(Default::default, |c| c.profile.driver);
+                if let Some(sql) = self.tabs[self.active].query(driver) {
+                    self.add_tab(conn, Kind::Sql(sql));
+                    self.execute();
+                }
+            }
+            Some(Action::Need(needs)) => {
+                for n in needs {
+                    match n {
+                        complete::Need::Tables(s) => self.request(conn, s.clone(), Cmd::Tables(s)),
+                        complete::Need::Columns(s, t) => {
+                            self.request(conn, format!("{s}.{t}"), Cmd::Columns(s, t))
+                        }
+                    }
+                }
+            }
+            Some(Action::Columns(s, t)) => self.request(conn, format!("{s}.{t}"), Cmd::Columns(s, t)),
             None => {}
+        }
+    }
+
+    fn import_dialog(&mut self, ctx: &egui::Context) {
+        let Some((items, selected)) = &mut self.import_dbeaver else { return };
+        let mut open = true;
+        import_dbeaver_dialog(ctx, items, selected, &mut self.import_list, &mut open);
+        let to_add = std::mem::take(&mut self.import_list);
+        let count = to_add.len();
+        for p in to_add {
+            let id = self.add_conn(p);
+            self.connect(id);
+        }
+        if count > 0 {
+            self.status = format!("Imported {count} connection(s) from DBeaver");
+        }
+        if !open {
+            self.import_dbeaver = None;
+        }
+    }
+
+    fn dialog(&mut self, ctx: &egui::Context) {
+        let Some(e) = &mut self.edit else {
+            return;
+        };
+        let mut open = true;
+        let act = connection::dialog(ctx, &mut e.profile, &mut e.password, &mut open, e.test.as_ref());
+        match act {
+            Some(DialogAction::Test) => {
+                e.test = Some(None);
+                let cfg = Box::new(e.profile.config(&e.password));
+                self.worker.send(TEST_CONN, Cmd::Test(cfg));
+            }
+            Some(DialogAction::Connect) => {
+                let e = self.edit.take().expect("checked above");
+                let id = match e.conn.and_then(|id| self.conn_mut(id)) {
+                    Some(c) => {
+                        // Rename/move: drop the keyring entry stored under the old key.
+                        if c.profile.key() != e.profile.key() {
+                            let old = Profile { save_password: false, ..c.profile.clone() };
+                            let _ = old.store_password("");
+                        }
+                        c.profile = e.profile;
+                        c.password = e.password;
+                        c.id
+                    }
+                    None => {
+                        let id = self.add_conn(e.profile);
+                        if let Some(c) = self.conn_mut(id) {
+                            c.password = e.password;
+                        }
+                        // Fresh connection: point an empty script at it.
+                        if let Some(t) = self.tabs.get_mut(self.active)
+                            && self.conns.iter().all(|c| c.id != t.conn)
+                        {
+                            t.conn = id;
+                        }
+                        id
+                    }
+                };
+                self.connect(id);
+            }
+            None => {}
+        }
+        if !open {
+            self.edit = None;
         }
     }
 }
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, eframe::APP_KEY, &self.profile);
+        let ws = Workspace {
+            conns: self
+                .conns
+                .iter()
+                .map(|c| (c.profile.clone(), c.connected || c.connecting))
+                .collect(),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| (self.conns.iter().position(|c| c.id == t.conn), t.kind.clone()))
+                .collect(),
+            active: self.active,
+        };
+        eframe::set_value(storage, WORKSPACE_KEY, &ws);
+        eframe::set_value(storage, appearance::KEY, &self.appearance);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
-        if self.show_connect
-            && connection::dialog(
-                &ctx,
-                &mut self.profile,
-                &mut self.password,
-                &mut self.show_connect,
-            )
-        {
-            self.connect();
-        }
+        self.dialog(&ctx);
+        self.import_dialog(&ctx);
+        let mut open = self.settings_open;
+        egui::Window::new("⚙ Appearance")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(&ctx, |ui| {
+                if self.appearance.ui(ui) {
+                    self.appearance.apply(&ctx);
+                }
+            });
+        self.settings_open = open;
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("nav")

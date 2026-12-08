@@ -15,10 +15,14 @@ pub enum Nav {
     Open(String, String),
     Select(String, String),
     SwitchDb(String),
+    Connect,
+    NewScript,
     EditConnection,
     Disconnect,
+    Delete,
     Refresh,
     RefreshSchema(String),
+    Er(String),
     RefreshTable(String, String),
 }
 
@@ -32,6 +36,12 @@ fn item(ui: &mut egui::Ui, label: &str, out: &mut Vec<Nav>, nav: impl FnOnce() -
 
 pub struct Tree<'a> {
     pub root: &'a str,
+    /// Driver icon (🐘, 🍃, …).
+    pub icon: &'a str,
+    /// Hover text (connection URL).
+    pub hint: &'a str,
+    pub connected: bool,
+    pub connecting: bool,
     pub active_db: &'a str,
     /// `Some` when "Show all databases" is on.
     pub databases: Option<&'a [String]>,
@@ -39,9 +49,35 @@ pub struct Tree<'a> {
 }
 
 /// Connection > [Databases > db >] Schemas > schema > Tables/Views > relation > columns.
+/// Call inside `ui.push_id(conn_id, ..)` so each connection keeps its own expand state.
 pub fn show(ui: &mut egui::Ui, tree: &Tree) -> Vec<Nav> {
     let mut out = Vec::new();
-    let r = CollapsingHeader::new(format!("🗄 {}", tree.root))
+    if !tree.connected {
+        let r = ui
+            .horizontal(|ui| {
+                let r = ui
+                    // Dimmed while disconnected; the icon shows the database type.
+                    .selectable_label(false, egui::RichText::new(format!("{} {}", tree.icon, tree.root)).weak())
+                    .on_hover_text(format!("{}\nDouble-click to connect", tree.hint));
+                if tree.connecting {
+                    ui.spinner();
+                }
+                r
+            })
+            .inner;
+        if r.double_clicked() && !tree.connecting {
+            out.push(Nav::Connect);
+        }
+        r.context_menu(|ui| {
+            item(ui, "⚡ Connect", &mut out, || Nav::Connect);
+            item(ui, "✏ Edit Connection…", &mut out, || Nav::EditConnection);
+            ui.separator();
+            item(ui, "🗑 Delete", &mut out, || Nav::Delete);
+        });
+        return out;
+    }
+    let r = CollapsingHeader::new(format!("{} {}", tree.icon, tree.root))
+        .id_salt("conn")
         .default_open(true)
         .show(ui, |ui| match tree.databases {
             Some(dbs) => {
@@ -57,13 +93,15 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree) -> Vec<Nav> {
             }
             None => schemas_node(ui, tree.schemas, &mut out),
         });
-    r.header_response.context_menu(|ui| {
+    r.header_response.on_hover_text(tree.hint).context_menu(|ui| {
+        item(ui, "📝 New SQL Script", &mut out, || Nav::NewScript);
         item(ui, "✏ Edit Connection…", &mut out, || {
             Nav::EditConnection
         });
         item(ui, "⟳ Refresh", &mut out, || Nav::Refresh);
         ui.separator();
         item(ui, "⏏ Disconnect", &mut out, || Nav::Disconnect);
+        item(ui, "🗑 Delete", &mut out, || Nav::Delete);
     });
     out
 }
@@ -125,6 +163,7 @@ fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, out: &mut Vec<Nav
         out.push(Nav::Tables(name.to_owned()));
     }
     r.header_response.context_menu(|ui| {
+        item(ui, "🔀 ER Diagram", out, || Nav::Er(name.to_owned()));
         item(ui, "⟳ Refresh", out, || {
             Nav::RefreshSchema(name.to_owned())
         });

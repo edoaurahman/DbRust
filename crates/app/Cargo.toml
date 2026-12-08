@@ -2,6 +2,9 @@
 name = "dbrust"
 version = "0.1.0"
 edition = "2024"
+description = "Lightweight database desktop client (PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB)"
+license = "MIT"
+repository = "https://github.com/edoaurahman/DbRust"
 
 [dependencies]
 dbrust-core = { version = "0.1.0", path = "../core" }
@@ -9,4 +12,10 @@ eframe = { version = "0.38.0", features = ["persistence"] }
 egui_extras = "0.38.0"
 keyring = "4.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+dirs = "5.0"
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["block-padding", "zeroize"] }
+block-padding = "0.4"
+cipher = "0.5"
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

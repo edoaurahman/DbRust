@@ -1,22 +1,27 @@
-use dbrust_core::Config;
+use dbrust_core::{Config, Driver};
 use eframe::egui;
 
 const KEYRING_SERVICE: &str = "dbrust";
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(default)]
 pub struct Profile {
+    pub driver: Driver,
+    /// Display name; empty = `user@host:port/db`.
+    pub name: String,
     pub host: String,
     pub port: u16,
     pub user: String,
     pub dbname: String,
     pub save_password: bool,
-    #[serde(default)]
     pub show_all: bool,
 }
 
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            driver: Driver::Postgres,
+            name: String::new(),
             host: "localhost".into(),
             port: 5432,
             user: "postgres".into(),
@@ -28,21 +33,51 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// Keyring key; Postgres keeps the old format so saved passwords survive.
     pub fn key(&self) -> String {
-        format!("{}@{}:{}/{}", self.user, self.host, self.port, self.dbname)
+        // Connection-string mode: the (password-free) URI identifies the connection.
+        if self.uses_uri() {
+            return self.host.clone();
+        }
+        let base = format!("{}@{}:{}/{}", self.user, self.host, self.port, self.dbname);
+        match self.driver {
+            Driver::Postgres => base,
+            d => format!("{}://{base}", d.scheme()),
+        }
+    }
+
+    /// MongoDB with a full connection string in `host`.
+    pub fn uses_uri(&self) -> bool {
+        self.driver == Driver::MongoDb && self.host.starts_with("mongodb")
+    }
+
+    pub fn for_driver(driver: Driver) -> Self {
+        Self {
+            driver,
+            port: driver.default_port(),
+            user: driver.default_user().into(),
+            dbname: driver.default_db().into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn title(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.key()
+        } else {
+            self.name.clone()
+        }
     }
 
     pub fn config(&self, password: &str) -> Config {
-        let mut c = Config::new();
-        c.host(&self.host)
-            .port(self.port)
-            .user(&self.user)
-            .dbname(&self.dbname);
-        if !password.is_empty() {
-            c.password(password);
+        Config {
+            driver: self.driver,
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            password: password.into(),
+            dbname: self.dbname.clone(),
         }
-        c.application_name("DbRust");
-        c
     }
 
     pub fn load_password(&self) -> String {
@@ -64,46 +99,328 @@ impl Profile {
     }
 }
 
-/// DBeaver-style "Connect to a database" dialog. Returns true when Connect is pressed.
+pub enum DialogAction {
+    Connect,
+    Test,
+}
+
+/// DBeaver-style "Connection settings" dialog.
+/// `test` = last Test Connection result (`None` while running).
 pub fn dialog(
     ctx: &egui::Context,
     profile: &mut Profile,
     password: &mut String,
     open: &mut bool,
-) -> bool {
-    let mut connect = false;
+    test: Option<&Option<Result<String, String>>>,
+) -> Option<DialogAction> {
+    let mut act = None;
     let resp = egui::Modal::new(egui::Id::unique("connect")).show(ctx, |ui| {
-        ui.set_width(400.0);
-        ui.heading("Connect to a database");
-        ui.label("🐘 PostgreSQL");
+        ui.set_width(460.0);
+        ui.heading("Connection settings");
+        let mut driver = profile.driver;
+        ui.horizontal(|ui| {
+            for d in Driver::ALL {
+                ui.selectable_value(&mut driver, d, format!("{} {}", d.icon(), d.name()));
+            }
+        });
+        if driver != profile.driver {
+            // Swap driver defaults, keep what the user typed for host/name.
+            *profile = Profile {
+                name: std::mem::take(&mut profile.name),
+                host: std::mem::take(&mut profile.host),
+                save_password: profile.save_password,
+                ..Profile::for_driver(driver)
+            };
+        }
         ui.separator();
-        egui::Grid::new("conn")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                field(ui, "Host", &mut profile.host, false);
-                ui.label("Port");
-                ui.add(egui::DragValue::new(&mut profile.port));
-                ui.end_row();
-                field(ui, "Database", &mut profile.dbname, false);
-                field(ui, "Username", &mut profile.user, false);
+        let grid = |ui: &mut egui::Ui, id: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Grid::new(id)
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .min_col_width(110.0)
+                .show(ui, add);
+        };
+        let key = profile.key();
+        grid(ui, "conn_name", &mut |ui| {
+            ui.label("Connection name");
+            ui.add(
+                egui::TextEdit::singleline(&mut profile.name)
+                    .hint_text(key.clone())
+                    .desired_width(300.0),
+            );
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        ui.group(|ui| {
+            ui.strong("Server");
+            grid(ui, "conn_server", &mut |ui| {
+                if profile.driver == Driver::MongoDb {
+                    ui.label("Connect by");
+                    ui.horizontal(|ui| {
+                        let uri = profile.uses_uri();
+                        if ui.selectable_label(!uri, "Host").clicked() && uri {
+                            profile.host = "localhost".into();
+                        }
+                        if ui.selectable_label(uri, "Connection string").clicked() && !uri {
+                            profile.host = "mongodb://".into();
+                        }
+                    });
+                    ui.end_row();
+                }
+                if profile.uses_uri() {
+                    ui.label("URI");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.host)
+                            .hint_text("mongodb://user:pass@host:27017/?authSource=admin")
+                            .desired_width(300.0),
+                    );
+                    ui.end_row();
+                    // Keep the secret out of the saved profile: it moves to the password field / keyring.
+                    if let Some((stripped, pwd)) = split_uri_password(&profile.host) {
+                        profile.host = stripped;
+                        *password = pwd;
+                    }
+                } else {
+                    field(ui, "Host", &mut profile.host, false);
+                    ui.label("Port");
+                    ui.add(egui::DragValue::new(&mut profile.port).range(1..=65535));
+                    ui.end_row();
+                }
+                let db = if profile.driver == Driver::Redis { "DB index" } else { "Database" };
+                field(ui, db, &mut profile.dbname, false);
+            });
+            if profile.driver != Driver::Redis {
+                ui.checkbox(&mut profile.show_all, "Show all databases");
+            }
+        });
+        ui.group(|ui| {
+            ui.strong("Authentication");
+            let uri = profile.uses_uri();
+            grid(ui, "conn_auth", &mut |ui| {
+                if !uri {
+                    field(ui, "Username", &mut profile.user, false);
+                }
                 field(ui, "Password", password, true);
             });
-        ui.checkbox(&mut profile.show_all, "Show all databases");
-        ui.checkbox(&mut profile.save_password, "Save password (OS keyring)");
+            if uri {
+                ui.weak("Username and options come from the URI; a password typed in the URI moves here.");
+            }
+            ui.checkbox(&mut profile.save_password, "Save password (OS keyring)");
+        });
+        ui.horizontal(|ui| {
+            ui.weak("URL:");
+            ui.monospace(if profile.uses_uri() {
+                profile.host.clone()
+            } else {
+                format!("{}://{}@{}:{}/{}", profile.driver.scheme(), profile.user, profile.host, profile.port, profile.dbname)
+            });
+        });
+        match test {
+            Some(None) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Testing…");
+                });
+            }
+            Some(Some(Ok(v))) => {
+                ui.colored_label(egui::Color32::from_rgb(80, 200, 120), format!("✔ Connected: {v}"));
+            }
+            Some(Some(Err(e))) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("✖ {e}"));
+            }
+            None => {}
+        }
         ui.separator();
         ui.horizontal(|ui| {
-            connect =
-                ui.button("Connect").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Cancel").clicked() {
-                *open = false;
+            if ui.button("🔍 Test Connection").clicked() {
+                act = Some(DialogAction::Test);
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    *open = false;
+                }
+                if ui.button("Connect").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    act = Some(DialogAction::Connect);
+                }
+            });
         });
     });
     if resp.should_close() {
         *open = false;
     }
-    connect
+    act
+}
+
+#[derive(serde::Deserialize)]
+struct DbeaverCred {
+    #[serde(rename = "#connection")]
+    conn: std::collections::HashMap<String, String>,
+}
+
+/// Try to read and decrypt DBeaver credentials.
+#[allow(unused_imports)]
+fn dbeaver_creds() -> Option<std::collections::HashMap<String, DbeaverCred>> {
+    use cbc::Decryptor;
+    use aes::Aes128;
+    use cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+    use std::fs;
+    let base = dirs::data_local_dir()?.join("DBeaverData");
+    let creds = base.join("workspace6").join("General").join(".dbeaver").join("credentials-config.json");
+    let data = fs::read(creds).ok()?;
+    if data.len() < 16 { return None; }
+    let iv = &data[..16];
+    let ct = &data[16..];
+    const KEY: [u8; 16] = [0xba, 0xbb, 0x4a, 0x9f, 0x77, 0x4a, 0xb8, 0x53, 0xc9, 0x6c, 0x2d, 0x65, 0x3d, 0xfe, 0x54, 0x4a];
+    let cipher = cbc::Decryptor::<aes::Aes128>::new_from_slices(&KEY, iv).ok()?;
+    let buf = ct.to_vec();
+    let pt = cipher.decrypt_padded_vec::<Pkcs7>(&buf).ok()?;
+    serde_json::from_slice(&pt).ok()
+}
+/// (profile, password).
+pub type DbeaverConn = (Profile, String);
+
+/// Parse DBeaver data-sources.json and return every connection of a supported driver.
+pub fn dbeaver_connections() -> Vec<DbeaverConn> {
+    use std::fs;
+    let Some(creds) = dbeaver_creds() else { return Vec::new(); };
+    let Some(base) = dirs::data_local_dir() else { return Vec::new(); };
+    let ds = base.join("DBeaverData").join("workspace6").join("General").join(".dbeaver").join("data-sources.json");
+    let data = match fs::read_to_string(ds) { Ok(d) => d, Err(_) => return Vec::new() };
+    let v: serde_json::Value = match serde_json::from_str(&data) { Ok(v) => v, Err(_) => return Vec::new() };
+    let Some(conns) = v.get("connections").and_then(|v| v.as_object()) else { return Vec::new(); };
+    let mut out = Vec::new();
+    for (id, c) in conns {
+        let driver = match c.get("provider").and_then(|v| v.as_str()) {
+            Some("postgresql") => Driver::Postgres,
+            Some("sqlserver") => Driver::SqlServer,
+            Some("clickhouse") => Driver::ClickHouse,
+            Some("redis") => Driver::Redis,
+            Some("mongodb") => Driver::MongoDb,
+            _ => continue,
+        };
+        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cfg = match c.get("configuration") { Some(cfg) => cfg, None => continue };
+        let host = cfg.get("host").and_then(|v| v.as_str()).unwrap_or("localhost").to_string();
+        // DBeaver stores port as a string ("5432").
+        let port = cfg.get("port")
+            .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or(v.as_u64().map(|n| n as u16)))
+            .unwrap_or(driver.default_port());
+        let db = cfg.get("database").and_then(|v| v.as_str()).unwrap_or(driver.default_db()).to_string();
+        let cred = match creds.get(id) {
+            Some(c) => match (c.conn.get("user"), c.conn.get("password")) {
+                (Some(u), Some(p)) => (u.clone(), p.clone()),
+                _ => continue,
+            },
+            None => continue,
+        };
+        // A password in credentials-config.json means DBeaver saved it; keep it.
+        let save = c.get("save-password").and_then(|v| v.as_bool()).unwrap_or(!cred.1.is_empty());
+        let (user, password) = cred;
+        let profile = Profile { name, host, port, dbname: db, user, save_password: save, ..Profile::for_driver(driver) };
+        out.push((profile, password));
+    }
+    out
+}
+
+/// Import dialog for DBeaver connections.
+/// `items`/`selected` must persist across frames (own by the caller): re-reading
+/// the DBeaver files and resetting selection every frame would wipe every click.
+pub fn import_dbeaver_dialog(
+    ctx: &egui::Context,
+    items: &[DbeaverConn],
+    selected: &mut Vec<bool>,
+    out: &mut Vec<Profile>,
+    open: &mut bool,
+) {
+    selected.resize(items.len(), false);
+    let resp = egui::Modal::new(egui::Id::unique("import_dbeaver")).show(ctx, |ui| {
+        ui.set_width(600.0);
+        ui.heading("Import from DBeaver");
+        ui.label("Supported connections found in ~/.local/share/DBeaverData");
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            egui::Grid::new("imp").num_columns(8).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.strong("✓"); ui.strong("Driver"); ui.strong("Name"); ui.strong("Host"); ui.strong("Port");
+                ui.strong("Database"); ui.strong("User"); ui.strong("Save pwd"); ui.end_row();
+                for (i, (p, _)) in items.iter().enumerate() {
+                    ui.checkbox(&mut selected[i], "");
+                    ui.label(format!("{} {}", p.driver.icon(), p.driver.name()));
+                    ui.label(&p.name);
+                    ui.label(&p.host);
+                    ui.label(p.port.to_string());
+                    ui.label(&p.dbname);
+                    ui.label(&p.user);
+                    ui.label(if p.save_password { "yes" } else { "no" });
+                    ui.end_row();
+                }
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Select All").clicked() { selected.fill(true); }
+            if ui.button("Select None").clicked() { selected.fill(false); }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() { *open = false; }
+                if ui.button("Import Selected").clicked() {
+                    for (i, sel) in selected.iter().enumerate() {
+                        if *sel {
+                            let (prof, pwd) = items[i].clone();
+                            if prof.save_password {
+                                let _ = prof.store_password(&pwd);
+                            }
+                            out.push(prof);
+                        }
+                    }
+                    *open = false;
+                }
+            });
+        });
+    });
+    if resp.should_close() { *open = false; }
+}
+/// `mongodb://user:p%40ss@host/…` -> (`mongodb://user@host/…`, `p@ss`); `None` without a password.
+fn split_uri_password(uri: &str) -> Option<(String, String)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let at = rest[..authority_end].rfind('@')?;
+    let (user, pwd) = rest[..at].split_once(':')?;
+    Some((format!("{scheme}://{user}{}", &rest[at..]), percent_decode(pwd)))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_password_from_uri() {
+        let (uri, pwd) = split_uri_password("mongodb://user:p%23ss!w0rd%40x@db.example.com:27017/").unwrap();
+        assert_eq!((uri.as_str(), pwd.as_str()), ("mongodb://user@db.example.com:27017/", "p#ss!w0rd@x"));
+        let (uri, pwd) = split_uri_password("mongodb+srv://a:b@c.net/db?authSource=x&w=1").unwrap();
+        assert_eq!((uri.as_str(), pwd.as_str()), ("mongodb+srv://a@c.net/db?authSource=x&w=1", "b"));
+        assert!(split_uri_password("mongodb://user@host:27017/").is_none());
+        assert!(split_uri_password("mongodb://host/?x=a:b@c").is_none());
+        assert_eq!(percent_decode("100%"), "100%");
+    }
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool) {
@@ -111,7 +428,7 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool) {
     ui.add(
         egui::TextEdit::singleline(value)
             .password(secret)
-            .desired_width(260.0),
+            .desired_width(300.0),
     );
     ui.end_row();
 }
