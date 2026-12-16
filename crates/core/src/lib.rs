@@ -2,6 +2,7 @@ mod clickhouse;
 mod kv;
 mod mongo;
 mod mssql;
+mod sqlite;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -38,10 +39,11 @@ pub enum Driver {
     ClickHouse,
     Redis,
     MongoDb,
+    Sqlite,
 }
 
 impl Driver {
-    pub const ALL: [Driver; 5] = [Self::Postgres, Self::SqlServer, Self::ClickHouse, Self::Redis, Self::MongoDb];
+    pub const ALL: [Driver; 6] = [Self::Postgres, Self::SqlServer, Self::ClickHouse, Self::Redis, Self::MongoDb, Self::Sqlite];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -50,6 +52,7 @@ impl Driver {
             Self::ClickHouse => "ClickHouse",
             Self::Redis => "Redis",
             Self::MongoDb => "MongoDB",
+            Self::Sqlite => "SQLite",
         }
     }
 
@@ -60,6 +63,7 @@ impl Driver {
             Self::ClickHouse => "📊",
             Self::Redis => "🔑",
             Self::MongoDb => "🍃",
+            Self::Sqlite => "🪶",
         }
     }
 
@@ -70,6 +74,7 @@ impl Driver {
             Self::ClickHouse => "clickhouse",
             Self::Redis => "redis",
             Self::MongoDb => "mongodb",
+            Self::Sqlite => "sqlite",
         }
     }
 
@@ -80,6 +85,7 @@ impl Driver {
             Self::ClickHouse => 8123,
             Self::Redis => 6379,
             Self::MongoDb => 27017,
+            Self::Sqlite => 0,
         }
     }
 
@@ -88,7 +94,7 @@ impl Driver {
             Self::Postgres => "postgres",
             Self::SqlServer => "sa",
             Self::ClickHouse => "default",
-            Self::Redis | Self::MongoDb => "",
+            Self::Redis | Self::MongoDb | Self::Sqlite => "",
         }
     }
 
@@ -100,6 +106,7 @@ impl Driver {
             Self::ClickHouse => "default",
             Self::Redis => "0",
             Self::MongoDb => "admin",
+            Self::Sqlite => "main",
         }
     }
 
@@ -184,6 +191,7 @@ pub enum Session {
     ClickHouse(clickhouse::Conn),
     Redis(kv::Conn),
     Mongo(mongo::Conn),
+    Sqlite(sqlite::Conn),
 }
 
 pub async fn connect(c: &Config) -> Result<Session> {
@@ -194,6 +202,7 @@ pub async fn connect(c: &Config) -> Result<Session> {
             Driver::ClickHouse => Session::ClickHouse(clickhouse::connect(c).await?),
             Driver::Redis => Session::Redis(kv::connect(c).await?),
             Driver::MongoDb => Session::Mongo(mongo::connect(c).await?),
+            Driver::Sqlite => Session::Sqlite(sqlite::connect(c).await?),
         })
     };
     tokio::time::timeout(Duration::from_secs(10), fut)
@@ -249,12 +258,14 @@ pub fn page_query(
             let text = match driver {
                 Driver::SqlServer => format!("CAST({col} AS NVARCHAR(MAX))"),
                 Driver::ClickHouse => format!("toString({col})"),
+                // SQLite: LIKE is already case-insensitive for ASCII; CAST makes numbers searchable.
+                Driver::Sqlite => format!("CAST({col} AS TEXT)"),
                 _ => format!("{col}::text"),
             };
             match v.strip_prefix('=') {
                 Some(exact) => format!("{text} = {}", driver.lit(exact)),
                 // SQL Server's default collations are case-insensitive already.
-                None if driver == Driver::SqlServer => format!("{text} LIKE {}", driver.lit(&format!("%{v}%"))),
+                None if matches!(driver, Driver::SqlServer | Driver::Sqlite) => format!("{text} LIKE {}", driver.lit(&format!("%{v}%"))),
                 None => format!("{text} ILIKE {}", driver.lit(&format!("%{v}%"))),
             }
         })
@@ -289,6 +300,7 @@ impl Session {
             Self::ClickHouse(_) => Driver::ClickHouse,
             Self::Redis(_) => Driver::Redis,
             Self::Mongo(_) => Driver::MongoDb,
+            Self::Sqlite(_) => Driver::Sqlite,
         }
     }
 
@@ -301,6 +313,7 @@ impl Session {
             Self::ClickHouse(c) => c.run(sql).await,
             Self::Redis(c) => c.run(sql).await,
             Self::Mongo(c) => c.run(sql).await,
+            Self::Sqlite(c) => c.run(sql).await,
         }
     }
 
@@ -308,6 +321,7 @@ impl Session {
         let sql = match self {
             Self::Redis(c) => return c.version().await,
             Self::Mongo(c) => return c.version().await,
+            Self::Sqlite(c) => return c.version().await,
             Self::Mssql(_) => "SELECT @@VERSION",
             _ => "SELECT version()",
         };
@@ -321,6 +335,7 @@ impl Session {
             Self::ClickHouse(_) => "SELECT name FROM system.databases ORDER BY name",
             Self::Redis(_) => return Ok((0..16).map(|i| i.to_string()).collect()),
             Self::Mongo(c) => return c.databases().await,
+            Self::Sqlite(_) => return Ok(Vec::new()),
         };
         self.column0(sql).await
     }
@@ -343,6 +358,7 @@ impl Session {
                 let dbs = c.databases().await?;
                 return Ok(dbs.into_iter().filter(|d| !["admin", "config", "local"].contains(&d.as_str())).collect());
             }
+            Self::Sqlite(c) => return c.schemas().await,
         };
         self.column0(sql).await
     }
@@ -354,6 +370,7 @@ impl Session {
             Self::Pg(c) => return pg_tables(c, schema).await,
             Self::Redis(c) => return c.keys().await,
             Self::Mongo(c) => return c.collections(schema).await,
+            Self::Sqlite(c) => return c.tables(schema).await,
             Self::Mssql(_) => format!(
                 "SELECT TABLE_NAME, CASE WHEN TABLE_TYPE = 'VIEW' THEN 1 ELSE 0 END \
                  FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = {s} ORDER BY 1"
@@ -379,6 +396,7 @@ impl Session {
             Self::Pg(c) => return pg_columns(c, schema, table).await,
             Self::Redis(c) => return c.key_info(table).await,
             Self::Mongo(c) => return c.fields(schema, table).await,
+            Self::Sqlite(c) => return c.columns(schema, table).await,
             Self::Mssql(_) => format!(
                 "SELECT COLUMN_NAME, DATA_TYPE, CASE WHEN IS_NULLABLE = 'YES' THEN 1 ELSE 0 END \
                  FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t} \
@@ -436,6 +454,7 @@ impl Session {
                 "SELECT table, name, type, is_in_primary_key, '', '' FROM system.columns \
                  WHERE database = {s} ORDER BY table, position"
             ),
+            Self::Sqlite(c) => return Ok(group_er(&c.er_rows(schema).await?)),
             Self::Redis(_) | Self::Mongo(_) => {
                 return Err(Error::Other(format!("ER diagram is not available for {}", self.driver().name())));
             }
@@ -526,6 +545,7 @@ mod tests {
         );
         assert!(page_query(Driver::ClickHouse, "db", "t", &f, 200, 0).contains("toString(\"name\") ILIKE '%o\\'k%'"));
         assert_eq!(page_query(Driver::Redis, "keys", "a b", &f, 200, 0), "KEYVIEW \"a b\"");
+        assert!(page_query(Driver::Sqlite, "main", "t", &f, 200, 0).contains("CAST(\"name\" AS TEXT) LIKE '%o''k%'"));
     }
 
     #[test]

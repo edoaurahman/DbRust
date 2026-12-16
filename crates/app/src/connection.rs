@@ -35,6 +35,9 @@ impl Default for Profile {
 impl Profile {
     /// Keyring key; Postgres keeps the old format so saved passwords survive.
     pub fn key(&self) -> String {
+        if self.driver == Driver::Sqlite {
+            return format!("sqlite://{}", self.host);
+        }
         // Connection-string mode: the (password-free) URI identifies the connection.
         if self.uses_uri() {
             return self.host.clone();
@@ -62,7 +65,10 @@ impl Profile {
     }
 
     pub fn title(&self) -> String {
-        if self.name.trim().is_empty() {
+        if self.name.trim().is_empty() && self.driver == Driver::Sqlite {
+            // File name reads better than the full path.
+            std::path::Path::new(&self.host).file_name().map_or_else(|| self.key(), |f| f.to_string_lossy().into_owned())
+        } else if self.name.trim().is_empty() {
             self.key()
         } else {
             self.name.clone()
@@ -125,9 +131,17 @@ pub fn dialog(
         });
         if driver != profile.driver {
             // Swap driver defaults, keep what the user typed for host/name.
+            // A file path is not a host name: don't carry it across SQLite <-> server drivers.
+            let host = if (driver == Driver::Sqlite) == (profile.driver == Driver::Sqlite) {
+                std::mem::take(&mut profile.host)
+            } else if driver == Driver::Sqlite {
+                String::new()
+            } else {
+                "localhost".into()
+            };
             *profile = Profile {
                 name: std::mem::take(&mut profile.name),
-                host: std::mem::take(&mut profile.host),
+                host,
                 save_password: profile.save_password,
                 ..Profile::for_driver(driver)
             };
@@ -151,6 +165,25 @@ pub fn dialog(
             ui.end_row();
         });
         ui.add_space(4.0);
+        if profile.driver == Driver::Sqlite {
+            ui.group(|ui| {
+                ui.strong("Database file");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.host)
+                            .hint_text("/path/to/database.db")
+                            .desired_width(330.0),
+                    );
+                    if ui.button("📂 Browse…").clicked() {
+                        pick_file(ctx);
+                    }
+                });
+                if let Some(path) = take_picked(ctx) {
+                    profile.host = path;
+                }
+            });
+        }
+        if profile.driver != Driver::Sqlite {
         ui.group(|ui| {
             ui.strong("Server");
             grid(ui, "conn_server", &mut |ui| {
@@ -207,10 +240,11 @@ pub fn dialog(
             }
             ui.checkbox(&mut profile.save_password, "Save password (OS keyring)");
         });
+        }
         ui.horizontal(|ui| {
             ui.weak("URL:");
-            ui.monospace(if profile.uses_uri() {
-                profile.host.clone()
+            ui.monospace(if profile.uses_uri() || profile.driver == Driver::Sqlite {
+                profile.key()
             } else {
                 format!("{}://{}@{}:{}/{}", profile.driver.scheme(), profile.user, profile.host, profile.port, profile.dbname)
             });
@@ -296,6 +330,7 @@ pub fn dbeaver_connections() -> Vec<DbeaverConn> {
             Some("clickhouse") => Driver::ClickHouse,
             Some("redis") => Driver::Redis,
             Some("mongodb") => Driver::MongoDb,
+            Some("sqlite") => Driver::Sqlite,
             _ => continue,
         };
         let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -378,6 +413,34 @@ pub fn import_dbeaver_dialog(
     });
     if resp.should_close() { *open = false; }
 }
+const PICKED: &str = "dbrust_sqlite_picked";
+
+/// Native "open file" dialog via zenity/kdialog on a thread, so the UI keeps drawing.
+// ponytail: Linux only (zenity/kdialog); add the `rfd` crate if other desktops need a picker.
+fn pick_file(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let filter = "SQLite databases | *.db *.sqlite *.sqlite3 *.db3";
+        let tries: [(&str, Vec<&str>); 2] = [
+            ("zenity", vec!["--file-selection", "--title=Open SQLite database", "--file-filter", filter, "--file-filter=All files | *"]),
+            ("kdialog", vec!["--getopenfilename", ".", "*.db *.sqlite *.sqlite3 *.db3|SQLite databases"]),
+        ];
+        for (cmd, args) in tries {
+            let Ok(out) = std::process::Command::new(cmd).args(args).output() else { continue };
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if out.status.success() && !path.is_empty() {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PICKED), path));
+                ctx.request_repaint();
+            }
+            return; // the tool ran (picked or cancelled): don't open a second dialog
+        }
+    });
+}
+
+fn take_picked(ctx: &egui::Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::unique(PICKED)))
+}
+
 /// `mongodb://user:p%40ss@host/…` -> (`mongodb://user@host/…`, `p@ss`); `None` without a password.
 fn split_uri_password(uri: &str) -> Option<(String, String)> {
     let (scheme, rest) = uri.split_once("://")?;

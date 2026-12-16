@@ -2,7 +2,7 @@
 name = "dbrust"
 version = "0.1.1"
 edition = "2024"
-description = "Lightweight database desktop client (PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB)"
+description = "Lightweight database desktop client (PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB, SQLite)"
 license = "MIT"
 repository = "https://github.com/edoaurahman/DbRust"
 

@@ -2,9 +2,9 @@
 Type=Application
 Name=DbRust
 GenericName=Database Client
-Comment=Lightweight database client for PostgreSQL, SQL Server, ClickHouse, Redis and MongoDB
+Comment=Lightweight database client for PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB and SQLite
 Exec=dbrust
 Icon=dbrust
 Terminal=false
 Categories=Development;Database;
-Keywords=database;sql;postgres;postgresql;mongodb;redis;clickhouse;sqlserver;
+Keywords=database;sql;postgres;postgresql;mongodb;redis;clickhouse;sqlserver;sqlite;

@@ -1,6 +1,6 @@
 # DbRust
 
-Lightweight database desktop client (PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB) written in Rust (egui). A fast alternative to DBeaver.
+Lightweight database desktop client (PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB, SQLite) written in Rust (egui). A fast alternative to DBeaver.
 
 ## Features (MVP)
 DBeaver-like layout: toolbar, Database Navigator, tabbed editors, status bar.
@@ -11,7 +11,7 @@ DBeaver-like layout: toolbar, Database Navigator, tabbed editors, status bar.
 - Persistent: connection (named), open tabs + scripts, tree expand state, auto-reconnect on startup; Test Connection
 - Table tabs (double-click): Properties (columns) and Data (paged 200 rows)
 - Virtualized result grid, [NULL] marker
-- Drivers: PostgreSQL, SQL Server (TDS), ClickHouse (HTTP 8123), Redis (keys in navigator; editor runs commands one per line, e.g. `HGETALL user:1`), MongoDB (databases → collections; editor takes mongosh-style `db.users.find({"age": {"$gt": 30}})` or a JSON command; or connect by connection string `mongodb://user:pass@host:27017/` (password moved to OS keyring))
+- Drivers: PostgreSQL, SQL Server (TDS), ClickHouse (HTTP 8123), Redis (keys in navigator; editor runs commands one per line, e.g. `HGETALL user:1`), MongoDB (databases → collections; editor takes mongosh-style `db.users.find({"age": {"$gt": 30}})` or a JSON command; or connect by connection string `mongodb://user:pass@host:27017/` (password moved to OS keyring)), SQLite (open a `.db` file, Browse… via zenity/kdialog; ER diagram from foreign keys)
 - Import connections from DBeaver (passwords decrypted)
 - Appearance (⚙ in toolbar): System / Light / Dark theme and accent colour, remembered
 - ER diagram per schema (right-click schema → ER Diagram): PK/FK, draggable tables, scroll to zoom

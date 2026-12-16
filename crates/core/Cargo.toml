@@ -11,6 +11,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", default-features = false }
 mongodb = { version = "3.10.2", default-features = false, features = ["compat-3-0-0", "openssl-tls", "dns-resolver"] }
 redis = { version = "1.8.4", default-features = false, features = ["tokio-comp", "aio"] }
+rusqlite = "0.44.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
