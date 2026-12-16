@@ -254,14 +254,7 @@ pub fn page_query(
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(col, v)| {
-            let col = quote_ident(col);
-            let text = match driver {
-                Driver::SqlServer => format!("CAST({col} AS NVARCHAR(MAX))"),
-                Driver::ClickHouse => format!("toString({col})"),
-                // SQLite: LIKE is already case-insensitive for ASCII; CAST makes numbers searchable.
-                Driver::Sqlite => format!("CAST({col} AS TEXT)"),
-                _ => format!("{col}::text"),
-            };
+            let text = as_text(driver, col);
             match v.strip_prefix('=') {
                 Some(exact) => format!("{text} = {}", driver.lit(exact)),
                 // SQL Server's default collations are case-insensitive already.
@@ -282,6 +275,52 @@ pub fn page_query(
         ),
         _ => format!("SELECT * FROM {from}{filter} LIMIT {limit} OFFSET {offset};"),
     }
+}
+
+/// Column cast to text, so it compares against the text values shown in the grid.
+fn as_text(driver: Driver, col: &str) -> String {
+    let col = quote_ident(col);
+    match driver {
+        Driver::SqlServer => format!("CAST({col} AS NVARCHAR(MAX))"),
+        Driver::ClickHouse => format!("toString({col})"),
+        // SQLite: LIKE is already case-insensitive for ASCII; CAST makes numbers searchable.
+        Driver::Sqlite => format!("CAST({col} AS TEXT)"),
+        _ => format!("{col}::text"),
+    }
+}
+
+/// Inline cell edit: sets `columns[col]` of one row. The row is matched by all its
+/// shown values and pinned to a single physical row (ctid / rowid / TOP 1), so no
+/// primary key is needed and duplicate rows are never all changed. `None` value = NULL.
+/// Returns None where inline editing isn't supported.
+// ponytail: values the grid renders differently from the server's text cast (e.g. SQL Server
+// datetimes) won't match and update 0 rows; switch to PK matching if that bites.
+pub fn update_query(
+    driver: Driver,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    row: &[Option<String>],
+    col: usize,
+    value: Option<&str>,
+) -> Option<String> {
+    let from = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    let set = format!("{} = {}", quote_ident(columns.get(col)?), value.map_or("NULL".into(), |v| driver.lit(v)));
+    let cond = columns
+        .iter()
+        .zip(row)
+        .map(|(c, v)| match v {
+            Some(v) => format!("{} = {}", as_text(driver, c), driver.lit(v)),
+            None => format!("{} IS NULL", quote_ident(c)),
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Some(match driver {
+        Driver::Postgres => format!("UPDATE {from} SET {set} WHERE ctid = (SELECT ctid FROM {from} WHERE {cond} LIMIT 1);"),
+        Driver::Sqlite => format!("UPDATE {from} SET {set} WHERE rowid = (SELECT rowid FROM {from} WHERE {cond} LIMIT 1);"),
+        Driver::SqlServer => format!("UPDATE TOP (1) {from} SET {set} WHERE {cond};"),
+        Driver::ClickHouse | Driver::Redis | Driver::MongoDb => return None,
+    })
 }
 
 fn cell(r: &[Option<String>], i: usize) -> String {
@@ -546,6 +585,18 @@ mod tests {
         assert!(page_query(Driver::ClickHouse, "db", "t", &f, 200, 0).contains("toString(\"name\") ILIKE '%o\\'k%'"));
         assert_eq!(page_query(Driver::Redis, "keys", "a b", &f, 200, 0), "KEYVIEW \"a b\"");
         assert!(page_query(Driver::Sqlite, "main", "t", &f, 200, 0).contains("CAST(\"name\" AS TEXT) LIKE '%o''k%'"));
+    }
+
+    #[test]
+    fn builds_cell_updates() {
+        let cols = ["id".to_string(), "name".to_string()];
+        let row = [Some("7".to_string()), None];
+        assert_eq!(
+            update_query(Driver::Postgres, "public", "t", &cols, &row, 1, Some("o'k")).unwrap(),
+            "UPDATE \"public\".\"t\" SET \"name\" = 'o''k' WHERE ctid = (SELECT ctid FROM \"public\".\"t\" WHERE \"id\"::text = '7' AND \"name\" IS NULL LIMIT 1);"
+        );
+        assert!(update_query(Driver::SqlServer, "dbo", "t", &cols, &row, 0, None).unwrap().starts_with("UPDATE TOP (1) \"dbo\".\"t\" SET \"id\" = NULL WHERE"));
+        assert!(update_query(Driver::MongoDb, "d", "c", &cols, &row, 0, None).is_none());
     }
 
     #[test]

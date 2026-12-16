@@ -562,6 +562,26 @@ impl App {
         };
         match tab.ui(ui, cols.map(Vec::as_slice), schemas) {
             Some(Action::Execute) => self.execute(),
+            Some(Action::Edit(r, c, v)) => {
+                let driver = self.conn(conn).map_or_else(Default::default, |c| c.profile.driver);
+                let tab = &mut self.tabs[self.active];
+                let sql = match (&tab.kind, &tab.out.result) {
+                    (Kind::Table { schema, table, .. }, Some(res)) => res.rows.get(r).and_then(|row| {
+                        dbrust_core::update_query(driver, schema, table, &res.columns, row, c, v.as_deref())
+                    }),
+                    _ => None,
+                };
+                // UPDATE + page reload in one batch, so the grid shows what was actually saved.
+                // ponytail: an UPDATE matching 0 rows isn't reported; the reloaded value just stays.
+                match sql.zip(tab.query(driver)) {
+                    Some((upd, page)) if !tab.out.busy => {
+                        tab.out.busy = true;
+                        self.worker.send(conn, Cmd::Run(tab.id, format!("{upd}\n{page}")));
+                    }
+                    Some(_) => {}
+                    None => self.status = format!("Inline editing isn't supported for {}", driver.name()),
+                }
+            }
             Some(Action::LoadEr(schema)) => {
                 let tab = &mut self.tabs[self.active];
                 tab.er.loading = true;

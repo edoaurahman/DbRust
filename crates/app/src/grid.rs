@@ -27,21 +27,32 @@ fn filtered_rows(r: &QueryResult, filters: &BTreeMap<String, String>) -> Vec<usi
         .collect()
 }
 
+/// What the user did in the grid this frame.
+pub enum Event {
+    /// Enter pressed in a filter box.
+    Submit,
+    /// Cell edit saved: (row index into `r.rows`, column, new value; None = NULL).
+    Edit(usize, usize, Option<String>),
+}
+
 /// Virtualized result grid with a DBGate-style per-column filter row under the header.
 /// Filtering is always client-side over the rows already loaded; the caller decides
 /// whether a submit (Enter pressed) should also trigger a server-side re-query.
-/// Returns true when Enter was pressed in a filter box.
+/// With `editable`, double-clicking a cell opens an editor.
 pub fn show(
     ui: &mut egui::Ui,
     id: egui::Id,
     r: &QueryResult,
     filters: &mut BTreeMap<String, String>,
-) -> bool {
+    editable: bool,
+) -> Option<Event> {
     if r.columns.is_empty() {
-        return false;
+        return None;
     }
 
-    let mut submit = false;
+    let mut event = None;
+    let edit_id = id.with("edit");
+    let mut open: Option<(usize, usize, String)> = None;
     egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
         let header_h = row_h * 2.0 + 10.0;
@@ -74,7 +85,7 @@ pub fn show(
                                     .id_salt((id, "filter", ci)),
                             );
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                submit = true;
+                                event = Some(Event::Submit);
                             }
                         });
                     });
@@ -87,20 +98,59 @@ pub fn show(
                     row.col(|ui| {
                         ui.weak((i + 1).to_string());
                     });
-                    for v in &r.rows[i] {
-                        row.col(|ui| match v {
-                            Some(v) => {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(v).monospace()).truncate(),
-                                );
-                            }
-                            None => {
-                                ui.weak("[NULL]");
+                    for (ci, v) in r.rows[i].iter().enumerate() {
+                        let (_, resp) = row.col(|ui| {
+                            let text = match v {
+                                Some(v) => egui::RichText::new(v).monospace(),
+                                None => egui::RichText::new("[NULL]").weak(),
+                            };
+                            // Non-selectable + click sense: text selection would swallow the double-click.
+                            let l = egui::Label::new(text).truncate();
+                            let l = if editable { l.selectable(false).sense(egui::Sense::click()) } else { l };
+                            if ui.add(l).double_clicked() && editable {
+                                open = Some((i, ci, v.clone().unwrap_or_default()));
                             }
                         });
+                        if editable && resp.interact(egui::Sense::click()).on_hover_text("Double-click to edit").double_clicked() {
+                            open = Some((i, ci, v.clone().unwrap_or_default()));
+                        }
                     }
                 });
             });
     });
-    submit
+    if let Some(o) = open {
+        ui.ctx().data_mut(|d| d.insert_temp(edit_id, o));
+    }
+    let Some((ri, ci, mut buf)) = ui.ctx().data(|d| d.get_temp::<(usize, usize, String)>(edit_id)) else {
+        return event;
+    };
+    let mut close = false;
+    egui::Window::new(format!("Edit {}", r.columns[ci]))
+        .id(edit_id)
+        .collapsible(false)
+        .default_width(500.0)
+        .show(ui.ctx(), |ui| {
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut buf).code_editor().desired_width(f32::INFINITY));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("💾 Save").clicked() {
+                    event = Some(Event::Edit(ri, ci, Some(buf.clone())));
+                    close = true;
+                }
+                if ui.button("Set NULL").clicked() {
+                    event = Some(Event::Edit(ri, ci, None));
+                    close = true;
+                }
+                close |= ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+        });
+    ui.ctx().data_mut(|d| {
+        if close {
+            d.remove::<(usize, usize, String)>(edit_id);
+        } else {
+            d.insert_temp(edit_id, (ri, ci, buf));
+        }
+    });
+    event
 }

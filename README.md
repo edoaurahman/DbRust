@@ -42,7 +42,9 @@ DBRUST_TEST_PG_USER=postgres cargo test    # + live server test
 - `crates/app` — egui UI (`navigator`, `tabs`, `grid`, `connection`); tokio runtime on background thread (`worker`)
 
 ## Not yet
-TLS (Postgres/ClickHouse/Redis), inline editing, export.
+TLS (Postgres/ClickHouse/Redis), inline editing for ClickHouse/Redis/MongoDB, export.
+
+Inline editing (Postgres, SQL Server, SQLite): double-click a cell in a table's Data tab.
 
 ## Release
 ```sh

@@ -65,17 +65,16 @@ impl Output {
         }
     }
 
-    /// Draws the grid with filter boxes; returns true if Enter was pressed in one.
-    fn grid(&mut self, ui: &mut egui::Ui, id: egui::Id) -> bool {
-        match &self.result {
-            Some(r) => grid::show(ui, id, r, &mut self.filters),
-            None => false,
-        }
+    /// Draws the grid with filter boxes.
+    fn grid(&mut self, ui: &mut egui::Ui, id: egui::Id, editable: bool) -> Option<grid::Event> {
+        grid::show(ui, id, self.result.as_ref()?, &mut self.filters, editable)
     }
 }
 
 pub enum Action {
     Execute,
+    /// Save an inline cell edit: (row index, column, new value; None = NULL).
+    Edit(usize, usize, Option<String>),
     /// (Re)load the ER diagram of this schema.
     LoadEr(String),
     /// Open the table's current query (with filters) in a new SQL script.
@@ -179,7 +178,7 @@ impl Tab {
                 } else if let Some(cols) = columns {
                     // Properties is a small, static list; no filter row needed.
                     let mut unused = BTreeMap::new();
-                    grid::show(ui, id.with("props"), &properties(cols), &mut unused);
+                    grid::show(ui, id.with("props"), &properties(cols), &mut unused, false);
                     None
                 } else {
                     ui.spinner();
@@ -209,7 +208,7 @@ fn sql_ui(
             });
             ui.separator();
             // SQL Editor results are arbitrary queries: filtering is client-side only.
-            out.grid(ui, id.with("grid"));
+            out.grid(ui, id.with("grid"), false);
         });
     egui::ScrollArea::vertical()
         .id_salt(id.with("sql"))
@@ -382,9 +381,13 @@ fn data_ui(ui: &mut egui::Ui, id: egui::Id, offset: &mut u64, out: &mut Output) 
     });
     ui.separator();
     // Enter in a filter box re-queries the server (WHERE pushed into page_sql) from page 1.
-    if out.grid(ui, id.with("data")) {
-        *offset = 0;
-        act = Some(Action::Execute);
+    match out.grid(ui, id.with("data"), !out.busy) {
+        Some(grid::Event::Submit) => {
+            *offset = 0;
+            act = Some(Action::Execute);
+        }
+        Some(grid::Event::Edit(r, c, v)) => act = Some(Action::Edit(r, c, v)),
+        None => {}
     }
     act
 }
