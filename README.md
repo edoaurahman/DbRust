@@ -26,6 +26,11 @@ yay -S dbrust
 cargo run --release -p dbrust
 ```
 
+## macOS app bundle
+```sh
+scripts/build-app.sh          # -> dist/DbRust.app  (--open to launch it)
+```
+
 ## Test
 ```sh
 cargo test                                                   # unit tests
