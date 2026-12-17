@@ -172,7 +172,7 @@ impl Conn {
 }
 
 /// Data tab query: per-field filters (plain = case-insensitive regex substring, `=v` = exact).
-pub fn page(db: &str, coll: &str, filters: &BTreeMap<String, String>, limit: u64, offset: u64) -> String {
+pub fn page(db: &str, coll: &str, filters: &BTreeMap<String, String>, sort: Option<(&str, bool)>, limit: u64, offset: u64) -> String {
     let cond: serde_json::Map<String, Value> = filters
         .iter()
         .filter(|(_, v)| !v.is_empty())
@@ -188,8 +188,9 @@ pub fn page(db: &str, coll: &str, filters: &BTreeMap<String, String>, limit: u64
             (k.clone(), cond)
         })
         .collect();
+    let sort = sort.map_or(String::new(), |(k, desc)| format!(".sort({})", serde_json::json!({ k: if desc { -1 } else { 1 } })));
     format!(
-        "db.getSiblingDB({}).getCollection({}).find({}).skip({offset}).limit({limit})",
+        "db.getSiblingDB({}).getCollection({}).find({}){sort}.skip({offset}).limit({limit})",
         Value::String(db.into()),
         Value::String(coll.into()),
         Value::Object(cond)
@@ -366,8 +367,9 @@ mod tests {
     #[test]
     fn page_round_trips_through_parser() {
         let f = BTreeMap::from([("name".to_string(), "a.b".to_string()), ("age".to_string(), "=7".to_string())]);
-        let q = page("shop", "my coll", &f, 200, 400);
+        let q = page("shop", "my coll", &f, Some(("age", true)), 200, 400);
         let c = parse_call(&q).unwrap();
+        assert_eq!(c.sort, Some(json!({"age": -1})));
         assert_eq!((c.db.as_deref(), c.coll.as_str(), c.skip, c.limit), (Some("shop"), "my coll", Some(400), Some(200)));
         assert_eq!(c.args[0], json!({"age": {"$in": [7, "7"]}, "name": {"$regex": "a\\.b", "$options": "i"}}));
     }

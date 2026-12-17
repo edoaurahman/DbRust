@@ -34,6 +34,8 @@ pub struct Output {
     pub busy: bool,
     /// DBGate-style per-column filter row: column name -> filter text.
     pub filters: BTreeMap<String, String>,
+    /// Sorted column and whether descending.
+    pub sort: Option<(String, bool)>,
     status: String,
     error: bool,
 }
@@ -66,8 +68,8 @@ impl Output {
     }
 
     /// Draws the grid with filter boxes.
-    fn grid(&mut self, ui: &mut egui::Ui, id: egui::Id, editable: bool) -> Option<grid::Event> {
-        grid::show(ui, id, self.result.as_ref()?, &mut self.filters, editable)
+    fn grid(&mut self, ui: &mut egui::Ui, id: egui::Id, local_sort: bool, editable: bool) -> Option<grid::Event> {
+        grid::show(ui, id, self.result.as_ref()?, &mut self.filters, &mut self.sort, local_sort, editable)
     }
 }
 
@@ -126,7 +128,10 @@ impl Tab {
                 table,
                 offset,
                 ..
-            } => Some(page_query(driver, schema, table, &self.out.filters, PAGE, *offset)),
+            } => {
+                let sort = self.out.sort.as_ref().map(|(c, d)| (c.as_str(), *d));
+                Some(page_query(driver, schema, table, &self.out.filters, sort, PAGE, *offset))
+            }
             Kind::Er(_) => None,
         }
     }
@@ -178,7 +183,7 @@ impl Tab {
                 } else if let Some(cols) = columns {
                     // Properties is a small, static list; no filter row needed.
                     let mut unused = BTreeMap::new();
-                    grid::show(ui, id.with("props"), &properties(cols), &mut unused, false);
+                    grid::show(ui, id.with("props"), &properties(cols), &mut unused, &mut None, false, false);
                     None
                 } else {
                     ui.spinner();
@@ -208,7 +213,7 @@ fn sql_ui(
             });
             ui.separator();
             // SQL Editor results are arbitrary queries: filtering is client-side only.
-            out.grid(ui, id.with("grid"), false);
+            out.grid(ui, id.with("grid"), true, false);
         });
     egui::ScrollArea::vertical()
         .id_salt(id.with("sql"))
@@ -381,8 +386,8 @@ fn data_ui(ui: &mut egui::Ui, id: egui::Id, offset: &mut u64, out: &mut Output) 
     });
     ui.separator();
     // Enter in a filter box re-queries the server (WHERE pushed into page_sql) from page 1.
-    match out.grid(ui, id.with("data"), !out.busy) {
-        Some(grid::Event::Submit) => {
+    match out.grid(ui, id.with("data"), false, !out.busy) {
+        Some(grid::Event::Submit | grid::Event::Sort) => {
             *offset = 0;
             act = Some(Action::Execute);
         }

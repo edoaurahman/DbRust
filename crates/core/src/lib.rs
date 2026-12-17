@@ -236,18 +236,20 @@ pub fn quote_ident(name: &str) -> String {
 }
 
 /// One page of a table for the Data tab, with DBGate-style column filters
-/// (plain text = case-insensitive substring, `=value` = exact match).
+/// (plain text = case-insensitive substring, `=value` = exact match) and an optional
+/// sort: (column, descending).
 pub fn page_query(
     driver: Driver,
     schema: &str,
     table: &str,
     filters: &BTreeMap<String, String>,
+    sort: Option<(&str, bool)>,
     limit: u64,
     offset: u64,
 ) -> String {
     match driver {
         Driver::Redis => return format!("{} {}", kv::VIEW, kv::quote(table)),
-        Driver::MongoDb => return mongo::page(schema, table, filters, limit, offset),
+        Driver::MongoDb => return mongo::page(schema, table, filters, sort, limit, offset),
         _ => {}
     }
     let conds: Vec<String> = filters
@@ -269,11 +271,13 @@ pub fn page_query(
         format!(" WHERE {}", conds.join(" AND "))
     };
     let from = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    let order = sort.map(|(c, desc)| format!(" ORDER BY {}{}", quote_ident(c), if desc { " DESC" } else { "" }));
     match driver {
         Driver::SqlServer => format!(
-            "SELECT * FROM {from}{filter} ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;"
+            "SELECT * FROM {from}{filter}{} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;",
+            order.as_deref().unwrap_or(" ORDER BY (SELECT NULL)")
         ),
-        _ => format!("SELECT * FROM {from}{filter} LIMIT {limit} OFFSET {offset};"),
+        _ => format!("SELECT * FROM {from}{filter}{} LIMIT {limit} OFFSET {offset};", order.unwrap_or_default()),
     }
 }
 
@@ -575,16 +579,21 @@ mod tests {
     fn pages_per_dialect() {
         let f = BTreeMap::from([("name".to_string(), "o'k".to_string()), ("id".to_string(), "=7".to_string())]);
         assert_eq!(
-            page_query(Driver::Postgres, "public", "users", &f, 200, 0),
+            page_query(Driver::Postgres, "public", "users", &f, None, 200, 0),
             "SELECT * FROM \"public\".\"users\" WHERE \"id\"::text = '7' AND \"name\"::text ILIKE '%o''k%' LIMIT 200 OFFSET 0;"
         );
         assert_eq!(
-            page_query(Driver::SqlServer, "dbo", "t", &BTreeMap::new(), 200, 400),
+            page_query(Driver::SqlServer, "dbo", "t", &BTreeMap::new(), None, 200, 400),
             "SELECT * FROM \"dbo\".\"t\" ORDER BY (SELECT NULL) OFFSET 400 ROWS FETCH NEXT 200 ROWS ONLY;"
         );
-        assert!(page_query(Driver::ClickHouse, "db", "t", &f, 200, 0).contains("toString(\"name\") ILIKE '%o\\'k%'"));
-        assert_eq!(page_query(Driver::Redis, "keys", "a b", &f, 200, 0), "KEYVIEW \"a b\"");
-        assert!(page_query(Driver::Sqlite, "main", "t", &f, 200, 0).contains("CAST(\"name\" AS TEXT) LIKE '%o''k%'"));
+        assert!(page_query(Driver::ClickHouse, "db", "t", &f, None, 200, 0).contains("toString(\"name\") ILIKE '%o\\'k%'"));
+        assert_eq!(
+            page_query(Driver::SqlServer, "dbo", "t", &BTreeMap::new(), Some(("id", true)), 200, 0),
+            "SELECT * FROM \"dbo\".\"t\" ORDER BY \"id\" DESC OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY;"
+        );
+        assert!(page_query(Driver::Postgres, "s", "t", &f, Some(("name", false)), 200, 0).ends_with("ORDER BY \"name\" LIMIT 200 OFFSET 0;"));
+        assert_eq!(page_query(Driver::Redis, "keys", "a b", &f, None, 200, 0), "KEYVIEW \"a b\"");
+        assert!(page_query(Driver::Sqlite, "main", "t", &f, None, 200, 0).contains("CAST(\"name\" AS TEXT) LIKE '%o''k%'"));
     }
 
     #[test]

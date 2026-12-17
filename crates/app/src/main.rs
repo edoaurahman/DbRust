@@ -517,7 +517,7 @@ impl App {
             }
             Nav::Select(s, t) => {
                 let driver = self.conn(id).map_or_else(Default::default, |c| c.profile.driver);
-                let sql = dbrust_core::page_query(driver, &s, &t, &BTreeMap::new(), tabs::PAGE, 0);
+                let sql = dbrust_core::page_query(driver, &s, &t, &BTreeMap::new(), None, tabs::PAGE, 0);
                 self.add_tab(id, Kind::Sql(sql));
             }
         }

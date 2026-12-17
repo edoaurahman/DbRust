@@ -27,10 +27,20 @@ fn filtered_rows(r: &QueryResult, filters: &BTreeMap<String, String>) -> Vec<usi
         .collect()
 }
 
+/// Numbers compare numerically, NULL first, else text.
+fn cmp_cells(a: Option<&String>, b: Option<&String>) -> std::cmp::Ordering {
+    match (a.and_then(|s| s.parse::<f64>().ok()), b.and_then(|s| s.parse::<f64>().ok())) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        _ => a.cmp(&b),
+    }
+}
+
 /// What the user did in the grid this frame.
 pub enum Event {
     /// Enter pressed in a filter box.
     Submit,
+    /// Column header clicked; the new sort is already stored.
+    Sort,
     /// Cell edit saved: (row index into `r.rows`, column, new value; None = NULL).
     Edit(usize, usize, Option<String>),
 }
@@ -39,11 +49,15 @@ pub enum Event {
 /// Filtering is always client-side over the rows already loaded; the caller decides
 /// whether a submit (Enter pressed) should also trigger a server-side re-query.
 /// With `editable`, double-clicking a cell opens an editor.
+/// Clicking a header cycles `sort` asc → desc → off; with `local_sort` rows are also
+/// sorted here (the Data tab instead re-queries with ORDER BY).
 pub fn show(
     ui: &mut egui::Ui,
     id: egui::Id,
     r: &QueryResult,
     filters: &mut BTreeMap<String, String>,
+    sort: &mut Option<(String, bool)>,
+    local_sort: bool,
     editable: bool,
 ) -> Option<Event> {
     if r.columns.is_empty() {
@@ -76,7 +90,21 @@ pub fn show(
                 for (ci, name) in r.columns.iter().enumerate() {
                     h.col(|ui| {
                         ui.vertical(|ui| {
-                            ui.strong(name);
+                            let arrow = match sort {
+                                Some((c, desc)) if c == name => if *desc { " ⬇" } else { " ⬆" },
+                                _ => "",
+                            };
+                            let head = egui::Label::new(egui::RichText::new(format!("{name}{arrow}")).strong())
+                                .selectable(false)
+                                .sense(egui::Sense::click());
+                            if ui.add(head).on_hover_text("Click to sort").clicked() {
+                                *sort = match sort.take() {
+                                    Some((c, false)) if c == *name => Some((c, true)),
+                                    Some((c, true)) if c == *name => None,
+                                    _ => Some((name.clone(), false)),
+                                };
+                                event = Some(Event::Sort);
+                            }
                             let entry = filters.entry(name.clone()).or_default();
                             let resp = ui.add(
                                 egui::TextEdit::singleline(entry)
@@ -91,7 +119,16 @@ pub fn show(
                     });
                 }
             });
-        let visible = filtered_rows(r, filters);
+        let mut visible = filtered_rows(r, filters);
+        if let Some((col, desc)) = sort.as_ref().filter(|_| local_sort)
+            && let Some(ci) = r.columns.iter().position(|c| c == col)
+        {
+            let cell = |i: usize| r.rows[i].get(ci).and_then(Option::as_ref);
+            visible.sort_by(|&a, &b| {
+                let o = cmp_cells(cell(a), cell(b));
+                if *desc { o.reverse() } else { o }
+            });
+        }
         table.body(|body| {
                 body.rows(row_h, visible.len(), |mut row| {
                     let i = visible[row.index()];
@@ -153,4 +190,11 @@ pub fn show(
         }
     });
     event
+}
+
+#[test]
+fn sorts_numbers_numerically() {
+    let (a, b, n) = (Some("9".to_string()), Some("10".to_string()), None);
+    assert!(cmp_cells(a.as_ref(), b.as_ref()).is_lt());
+    assert!(cmp_cells(n.as_ref(), a.as_ref()).is_lt());
 }
