@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Release DbRust: bump version, tag + push to GitHub, then update the AUR package.
-# Usage: scripts/release.sh 0.1.1        (DRY_RUN=1 skips pushes and the checksum download)
-# AUR checkout defaults to ../dbrust-aur next to this repo; override with AUR_DIR.
+# Release DbRust: bump version, tag + push to GitHub, update the AUR source package, then
+# wait for the CI release (Linux + macOS builds) and update the AUR prebuilt package.
+# Usage: scripts/release.sh 0.1.1        (DRY_RUN=1 skips pushes and downloads)
+# AUR checkouts default to ../dbrust-aur and ../dbrust-bin-aur; override with AUR_DIR / AUR_BIN_DIR.
 set -euo pipefail
 
 ver=${1:?usage: scripts/release.sh <version>   e.g. 0.1.1}
 [[ $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be X.Y.Z" >&2; exit 1; }
 repo=$(git -C "$(dirname "$0")/.." rev-parse --show-toplevel)
 aur=${AUR_DIR:-$repo/../dbrust-aur}
+aur_bin=${AUR_BIN_DIR:-$repo/../dbrust-bin-aur}
 run() { if [[ -n ${DRY_RUN:-} ]]; then echo "[dry-run] $*"; else "$@"; fi; }
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -17,6 +19,9 @@ cd "$repo"
 ! git rev-parse -q --verify "refs/tags/v$ver" >/dev/null || die "tag v$ver already exists"
 [[ -f $aur/PKGBUILD ]] || die "no PKGBUILD in $aur (set AUR_DIR)"
 [[ -z $(git -C "$aur" status --porcelain) ]] || die "$aur not clean"
+[[ -f $aur_bin/PKGBUILD ]] || die "no PKGBUILD in $aur_bin (set AUR_BIN_DIR)"
+[[ -z $(git -C "$aur_bin" status --porcelain) ]] || die "$aur_bin not clean"
+command -v gh >/dev/null || die "gh (GitHub CLI) is needed to wait for the CI release"
 
 # 1. GitHub: bump both crates (first `version =` line) + lockfile, test, tag, push.
 for f in crates/app/Cargo.toml crates/core/Cargo.toml; do
@@ -43,4 +48,24 @@ makepkg --printsrcinfo > .SRCINFO
 git commit -qam "Update to $ver"
 run git push -q origin master
 
-echo "Released v$ver: GitHub tag pushed, AUR updated (yay -Syu picks it up)."
+# 3. AUR prebuilt: wait for the tag's CI run to publish the release, checksum its tarball.
+asset="dbrust-$ver-x86_64-linux.tar.gz"
+if [[ -n ${DRY_RUN:-} ]]; then
+  sum=SKIP
+else
+  echo "Waiting for the CI release of v$ver (Linux + macOS builds)…"
+  for _ in $(seq 120); do
+    gh release view "v$ver" --repo edoaurahman/DbRust --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$asset" && break
+    sleep 30
+  done
+  sum=$(curl -fsSL --retry 5 --retry-delay 3 "https://github.com/edoaurahman/DbRust/releases/download/v$ver/$asset" | sha256sum | cut -d' ' -f1) \
+    || die "release asset $asset not found (check the GitHub Actions run), then update $aur_bin by hand"
+fi
+cd "$aur_bin"
+sed -i -e "s/^pkgver=.*/pkgver=$ver/" -e "s/^pkgrel=.*/pkgrel=1/" \
+       -e "s/^sha256sums=.*/sha256sums=('$sum')/" PKGBUILD
+makepkg --printsrcinfo > .SRCINFO
+git commit -qam "Update to $ver"
+run git push -q origin master
+
+echo "Released v$ver: GitHub release (Linux + macOS), AUR dbrust and dbrust-bin updated."

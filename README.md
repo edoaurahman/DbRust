@@ -9,17 +9,23 @@ DBeaver-like layout: toolbar, Database Navigator, tabbed editors, status bar.
 - SQL Editor tabs (Ctrl+] new, Ctrl+Enter execute), resizable results pane
 - SQL syntax highlight; autocomplete for keywords, schemas, tables, columns, `alias.` (Ctrl+Space, ↑↓, Enter/Tab, Esc)
 - Persistent: connection (named), open tabs + scripts, tree expand state, auto-reconnect on startup; Test Connection
-- Table tabs (double-click): Properties (columns) and Data (paged 200 rows)
-- Virtualized result grid, [NULL] marker
+- Table tabs (double-click): Properties (columns) and Data
+- DBeaver-style data editor (Postgres, SQL Server, SQLite): edit cells in place, paste from Excel, add / duplicate / delete rows; changes stay pending until Save (one transaction) or Cancel; Ctrl+S, Ctrl+Z
+- Paging (first / last with row count, page size, fetch more, fetch all), SQL filter bar with history, per-column filters, click-to-sort
+- Grid / Text / Record views, value panel (pretty JSON), Copy as and Export: CSV, TSV, JSON, SQL INSERT, Markdown
 - Drivers: PostgreSQL, SQL Server (TDS), ClickHouse (HTTP 8123), Redis (keys in navigator; editor runs commands one per line, e.g. `HGETALL user:1`), MongoDB (databases → collections; editor takes mongosh-style `db.users.find({"age": {"$gt": 30}})` or a JSON command; or connect by connection string `mongodb://user:pass@host:27017/` (password moved to OS keyring)), SQLite (open a `.db` file, Browse… via zenity/kdialog; ER diagram from foreign keys)
 - Import connections from DBeaver (passwords decrypted)
 - Appearance (⚙ in toolbar): System / Light / Dark theme and accent colour, remembered
 - ER diagram per schema (right-click schema → ER Diagram): PK/FK, draggable tables, scroll to zoom
 
-## Install (Arch Linux)
+## Install
+Arch Linux:
 ```sh
-yay -S dbrust
+yay -S dbrust-bin   # prebuilt from GitHub releases
+yay -S dbrust       # or build from source
 ```
+macOS (Apple Silicon) and Linux builds: [Releases](https://github.com/edoaurahman/DbRust/releases).
+The macOS app isn't notarized: right-click → Open the first time (or `xattr -dr com.apple.quarantine DbRust.app`).
 
 ## Run
 ```sh
@@ -42,13 +48,11 @@ DBRUST_TEST_PG_USER=postgres cargo test    # + live server test
 - `crates/app` — egui UI (`navigator`, `tabs`, `grid`, `connection`); tokio runtime on background thread (`worker`)
 
 ## Not yet
-TLS (Postgres/ClickHouse/Redis), inline editing for ClickHouse/Redis/MongoDB, export.
-
-Inline editing (Postgres, SQL Server, SQLite): double-click a cell in a table's Data tab.
+TLS (Postgres/ClickHouse/Redis), editing for ClickHouse/Redis/MongoDB, Windows / Intel Mac builds.
 
 ## Release
 ```sh
-scripts/release.sh 0.1.1   # bump, tag, push to GitHub, update AUR (DRY_RUN=1 to rehearse)
+scripts/release.sh 0.1.1   # bump, tag, push; CI builds Linux + macOS into a GitHub release; updates AUR dbrust + dbrust-bin
 ```
 
 ## License

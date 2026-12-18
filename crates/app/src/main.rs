@@ -295,6 +295,7 @@ impl App {
             return;
         }
         if let Some(sql) = tab.query(driver) {
+            tab.out.fetched_size = tab.out.page();
             tab.out.busy = true;
             self.worker.send(tab.conn, Cmd::Run(tab.id, sql));
         }
@@ -628,6 +629,7 @@ impl App {
             Some(Action::Save(stmts)) => {
                 let tab = &mut self.tabs[self.active];
                 if let Some(page) = tab.query(driver).filter(|_| !tab.out.busy && !stmts.is_empty()) {
+                    tab.out.fetched_size = tab.out.page();
                     tab.out.busy = true;
                     self.worker.send(conn, Cmd::Save(tab.id, stmts, page));
                 }

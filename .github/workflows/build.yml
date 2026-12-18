@@ -1,0 +1,73 @@
+# Builds Linux x86_64 (Arch, for the dbrust-bin AUR package) and macOS arm64 (.app).
+# A pushed tag vX.Y.Z also publishes both as a GitHub release; manual runs just keep artifacts.
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Built on Arch so it links the same libraries (OpenSSL) the AUR package depends on.
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p dbrust
+      - name: Package
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
+          dir=dbrust-$ver-x86_64-linux
+          mkdir "$dir"
+          cp target/release/dbrust packaging/dbrust.desktop packaging/dbrust.svg LICENSE README.md "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: '*.tar.gz'
+
+  macos:
+    runs-on: macos-14 # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: macos-${{ hashFiles('Cargo.lock') }}
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked --workspace
+      - run: scripts/build-app.sh
+      - name: Package
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
+          ditto -c -k --keepParent dist/DbRust.app "DbRust-$ver-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: '*.zip'
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" *.tar.gz *.zip --repo "$GITHUB_REPOSITORY" --title "DbRust ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

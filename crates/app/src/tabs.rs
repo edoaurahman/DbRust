@@ -72,6 +72,8 @@ pub struct Output {
     /// The running query fetches the next page to append ("200+").
     pub appending: bool,
     show_sql: bool,
+    /// Page size the shown rows were fetched with.
+    pub fetched_size: u64,
     preview: Option<Vec<String>>,
     /// Changes in the save in flight.
     saving: usize,
@@ -116,7 +118,12 @@ impl Output {
     /// Count reply for `sql`.
     pub fn counted(&mut self, sql: String, r: Result<u64, String>) {
         match r {
-            Ok(n) => self.total = Some((sql, n)),
+            Ok(n) => {
+                if !self.goto_last {
+                    (self.error, self.status) = (false, format!("Σ {n} row(s) match the filters"));
+                }
+                self.total = Some((sql, n));
+            }
             Err(e) => {
                 self.goto_last = false;
                 (self.error, self.status) = (true, format!("Count failed: {e}"));
@@ -557,7 +564,7 @@ fn data_ui(ui: &mut egui::Ui, id: egui::Id, offset: &mut u64, out: &mut Output, 
         let shown = if out.fetch_all { 0 } else { *offset };
         let of = total.map_or(String::new(), |t| format!(" of {t}"));
         ui.label(format!("{}–{}{of}", shown + rows.min(1), shown + rows));
-        let more = paged && rows > 0 && rows.is_multiple_of(page);
+        let more = paged && rows > 0 && rows.is_multiple_of(out.fetched_size.max(1));
         if ui.add_enabled(more && idle, egui::Button::new("▶")).on_hover_text("Next page").clicked() {
             *offset += rows;
             act = Some(Action::Execute);
@@ -575,9 +582,10 @@ fn data_ui(ui: &mut egui::Ui, id: egui::Id, offset: &mut u64, out: &mut Output, 
         let mut size_v = page;
         let size = ui
             .add_enabled(paged, egui::DragValue::new(&mut size_v).range(1..=1_000_000).prefix("Page size: "))
-            .on_hover_text("Rows per page");
+            .on_hover_text("Rows per page (applied on Enter / when you leave the box)");
         out.page_size = size_v;
-        if (size.lost_focus() || size.drag_stopped()) && size_v != page {
+        // Compare with the size the loaded page was fetched with, not last frame's value.
+        if (size.lost_focus() || size.drag_stopped()) && size_v != out.fetched_size {
             *offset = 0;
             act = Some(Action::Execute);
         }
