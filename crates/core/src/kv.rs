@@ -84,8 +84,8 @@ impl Conn {
         let ty: String = redis::cmd("TYPE").arg(key).query_async(&mut c).await?;
         let ttl: i64 = redis::cmd("TTL").arg(key).query_async(&mut c).await?;
         Ok(vec![
-            Column { name: "type".into(), data_type: ty, nullable: false },
-            Column { name: "ttl".into(), data_type: ttl.to_string(), nullable: false },
+            Column { name: "type".into(), data_type: ty, nullable: false, pk: false },
+            Column { name: "ttl".into(), data_type: ttl.to_string(), nullable: false, pk: false },
         ])
     }
 

@@ -43,6 +43,11 @@ pub enum Driver {
 }
 
 impl Driver {
+    /// Data grid edits can be saved (see `change_sql`).
+    pub fn editable(self) -> bool {
+        matches!(self, Self::Postgres | Self::SqlServer | Self::Sqlite)
+    }
+
     pub const ALL: [Driver; 6] = [Self::Postgres, Self::SqlServer, Self::ClickHouse, Self::Redis, Self::MongoDb, Self::Sqlite];
 
     pub fn name(self) -> &'static str {
@@ -142,6 +147,8 @@ pub struct Column {
     pub name: String,
     pub data_type: String,
     pub nullable: bool,
+    /// Part of the primary key (rows are matched by it when saving edits).
+    pub pk: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -235,24 +242,67 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// One page of a table for the Data tab, with DBGate-style column filters
-/// (plain text = case-insensitive substring, `=value` = exact match) and an optional
-/// sort: (column, descending).
-pub fn page_query(
-    driver: Driver,
-    schema: &str,
-    table: &str,
-    filters: &BTreeMap<String, String>,
-    sort: Option<(&str, bool)>,
-    limit: u64,
-    offset: u64,
-) -> String {
+/// What the Data tab shows of a table.
+#[derive(Debug, Clone)]
+pub struct Page<'a> {
+    /// DBGate-style column filters: plain text = case-insensitive substring, `=value` = exact.
+    pub filters: &'a BTreeMap<String, String>,
+    /// DBeaver's filter bar: a raw SQL condition (Mongo: a JSON filter document), ANDed in.
+    pub where_sql: &'a str,
+    /// (column, descending).
+    pub sort: Option<(&'a str, bool)>,
+    /// None = all rows.
+    pub limit: Option<u64>,
+    pub offset: u64,
+}
+
+static NO_FILTERS: BTreeMap<String, String> = BTreeMap::new();
+
+impl Default for Page<'_> {
+    fn default() -> Self {
+        Self { filters: &NO_FILTERS, where_sql: "", sort: None, limit: None, offset: 0 }
+    }
+}
+
+/// SELECT for one page of a table (or the Mongo / Redis equivalent).
+pub fn page_query(driver: Driver, schema: &str, table: &str, p: &Page) -> String {
     match driver {
         Driver::Redis => return format!("{} {}", kv::VIEW, kv::quote(table)),
-        Driver::MongoDb => return mongo::page(schema, table, filters, sort, limit, offset),
+        Driver::MongoDb => return mongo::page(schema, table, p),
         _ => {}
     }
-    let conds: Vec<String> = filters
+    let from = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    let filter = where_clause(driver, p);
+    let order = p.sort.map(|(c, desc)| format!(" ORDER BY {}{}", quote_ident(c), if desc { " DESC" } else { "" }));
+    let offset = p.offset;
+    match (driver, p.limit) {
+        (Driver::SqlServer, Some(limit)) => format!(
+            "SELECT * FROM {from}{filter}{} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;",
+            order.as_deref().unwrap_or(" ORDER BY (SELECT NULL)")
+        ),
+        (Driver::SqlServer, None) => format!("SELECT * FROM {from}{filter}{};", order.unwrap_or_default()),
+        (_, Some(limit)) => format!("SELECT * FROM {from}{filter}{} LIMIT {limit} OFFSET {offset};", order.unwrap_or_default()),
+        (_, None) => format!("SELECT * FROM {from}{filter}{};", order.unwrap_or_default()),
+    }
+}
+
+/// Rows the page's filters match, for "go to last page". One cell, a number.
+pub fn count_query(driver: Driver, schema: &str, table: &str, p: &Page) -> Option<String> {
+    match driver {
+        Driver::Redis => None,
+        Driver::MongoDb => Some(mongo::count(schema, table, p)),
+        _ => Some(format!(
+            "SELECT COUNT(*) FROM {}.{}{};",
+            quote_ident(schema),
+            quote_ident(table),
+            where_clause(driver, p)
+        )),
+    }
+}
+
+fn where_clause(driver: Driver, p: &Page) -> String {
+    let mut conds: Vec<String> = p
+        .filters
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(col, v)| {
@@ -265,20 +315,11 @@ pub fn page_query(
             }
         })
         .collect();
-    let filter = if conds.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conds.join(" AND "))
-    };
-    let from = format!("{}.{}", quote_ident(schema), quote_ident(table));
-    let order = sort.map(|(c, desc)| format!(" ORDER BY {}{}", quote_ident(c), if desc { " DESC" } else { "" }));
-    match driver {
-        Driver::SqlServer => format!(
-            "SELECT * FROM {from}{filter}{} OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY;",
-            order.as_deref().unwrap_or(" ORDER BY (SELECT NULL)")
-        ),
-        _ => format!("SELECT * FROM {from}{filter}{} LIMIT {limit} OFFSET {offset};", order.unwrap_or_default()),
+    let raw = p.where_sql.trim();
+    if !raw.is_empty() {
+        conds.insert(0, format!("({raw})"));
     }
+    if conds.is_empty() { String::new() } else { format!(" WHERE {}", conds.join(" AND ")) }
 }
 
 /// Column cast to text, so it compares against the text values shown in the grid.
@@ -293,37 +334,59 @@ fn as_text(driver: Driver, col: &str) -> String {
     }
 }
 
-/// Inline cell edit: sets `columns[col]` of one row. The row is matched by all its
-/// shown values and pinned to a single physical row (ctid / rowid / TOP 1), so no
-/// primary key is needed and duplicate rows are never all changed. `None` value = NULL.
-/// Returns None where inline editing isn't supported.
-// ponytail: values the grid renders differently from the server's text cast (e.g. SQL Server
-// datetimes) won't match and update 0 rows; switch to PK matching if that bites.
-pub fn update_query(
-    driver: Driver,
-    schema: &str,
-    table: &str,
-    columns: &[String],
-    row: &[Option<String>],
-    col: usize,
-    value: Option<&str>,
-) -> Option<String> {
+/// One unsaved grid edit. Rows are the values as fetched; sets are (column index, value; None = NULL).
+pub enum Change<'a> {
+    Update(&'a [Option<String>], Vec<(usize, Option<&'a str>)>),
+    Delete(&'a [Option<String>]),
+    /// Only the columns the user set; the rest get their DEFAULT.
+    Insert(Vec<(usize, Option<&'a str>)>),
+}
+
+/// SQL for one grid edit. With primary-key columns (`keys`, indices into `columns`) the row
+/// is matched by them; without, by all its shown values, pinned to one physical row
+/// (ctid / rowid / TOP 1) so duplicate rows are never all changed.
+/// Returns None where editing isn't supported.
+// ponytail: without a key, values the grid renders differently from the server's text cast
+// (e.g. SQL Server datetimes) won't match; the save then reports "matched no row".
+pub fn change_sql(driver: Driver, schema: &str, table: &str, columns: &[String], keys: &[usize], change: &Change) -> Option<String> {
+    if !driver.editable() {
+        return None;
+    }
     let from = format!("{}.{}", quote_ident(schema), quote_ident(table));
-    let set = format!("{} = {}", quote_ident(columns.get(col)?), value.map_or("NULL".into(), |v| driver.lit(v)));
-    let cond = columns
-        .iter()
-        .zip(row)
-        .map(|(c, v)| match v {
-            Some(v) => format!("{} = {}", as_text(driver, c), driver.lit(v)),
-            None => format!("{} IS NULL", quote_ident(c)),
-        })
-        .collect::<Vec<_>>()
-        .join(" AND ");
-    Some(match driver {
-        Driver::Postgres => format!("UPDATE {from} SET {set} WHERE ctid = (SELECT ctid FROM {from} WHERE {cond} LIMIT 1);"),
-        Driver::Sqlite => format!("UPDATE {from} SET {set} WHERE rowid = (SELECT rowid FROM {from} WHERE {cond} LIMIT 1);"),
-        Driver::SqlServer => format!("UPDATE TOP (1) {from} SET {set} WHERE {cond};"),
-        Driver::ClickHouse | Driver::Redis | Driver::MongoDb => return None,
+    let val = |v: Option<&str>| v.map_or("NULL".into(), |v| driver.lit(v));
+    let set = |set: &[(usize, Option<&str>)]| {
+        set.iter().map(|&(c, v)| format!("{} = {}", quote_ident(&columns[c]), val(v))).collect::<Vec<_>>().join(", ")
+    };
+    let cond = |row: &[Option<String>]| {
+        let idx: Vec<usize> = if keys.is_empty() { (0..columns.len()).collect() } else { keys.to_vec() };
+        idx.iter()
+            .map(|&i| match row.get(i).and_then(Option::as_ref) {
+                Some(v) if keys.is_empty() => format!("{} = {}", as_text(driver, &columns[i]), driver.lit(v)),
+                Some(v) => format!("{} = {}", quote_ident(&columns[i]), driver.lit(v)),
+                None => format!("{} IS NULL", quote_ident(&columns[i])),
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    // `verb` is "UPDATE {from} SET …" or "DELETE FROM {from}".
+    let target = |verb: String, row: &[Option<String>]| {
+        let cond = cond(row);
+        match driver {
+            _ if !keys.is_empty() => format!("{verb} WHERE {cond};"),
+            Driver::Postgres => format!("{verb} WHERE ctid = (SELECT ctid FROM {from} WHERE {cond} LIMIT 1);"),
+            Driver::SqlServer => format!("{} WHERE {cond};", verb.replacen("UPDATE ", "UPDATE TOP (1) ", 1).replacen("DELETE ", "DELETE TOP (1) ", 1)),
+            _ => format!("{verb} WHERE rowid = (SELECT rowid FROM {from} WHERE {cond} LIMIT 1);"),
+        }
+    };
+    Some(match change {
+        Change::Update(row, s) => target(format!("UPDATE {from} SET {}", set(s)), row),
+        Change::Delete(row) => target(format!("DELETE FROM {from}"), row),
+        Change::Insert(s) if s.is_empty() => format!("INSERT INTO {from} DEFAULT VALUES;"),
+        Change::Insert(s) => format!(
+            "INSERT INTO {from} ({}) VALUES ({});",
+            s.iter().map(|&(c, _)| quote_ident(&columns[c])).collect::<Vec<_>>().join(", "),
+            s.iter().map(|&(_, v)| val(v)).collect::<Vec<_>>().join(", ")
+        ),
     })
 }
 
@@ -357,6 +420,42 @@ impl Session {
             Self::Redis(c) => c.run(sql).await,
             Self::Mongo(c) => c.run(sql).await,
             Self::Sqlite(c) => c.run(sql).await,
+        }
+    }
+
+    /// Runs grid edits atomically: all or nothing. Every statement must hit exactly one row,
+    /// otherwise the whole save is rolled back (the row changed or vanished since it was fetched).
+    pub async fn save(&self, stmts: &[String]) -> Result<()> {
+        let miss = |i: usize| format!("change {} matched no row (changed or deleted since it was loaded?)", i + 1);
+        match self {
+            // One simple-query message is one implicit transaction; a DO block per change
+            // raises (and so aborts it) when nothing matched.
+            Self::Pg(c) => {
+                if stmts.iter().any(|s| s.contains("$dbrust$")) {
+                    return Err(Error::Other("a value contains $dbrust$; save it from the SQL editor".into()));
+                }
+                let sql: String = stmts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("DO $dbrust$ BEGIN {s} IF NOT FOUND THEN RAISE EXCEPTION '{}'; END IF; END $dbrust$;\n", miss(i)))
+                    .collect();
+                c.simple_query(&sql).await?;
+                Ok(())
+            }
+            Self::Mssql(c) => {
+                let body: String = stmts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| format!("{s}\nIF @@ROWCOUNT <> 1 THROW 50000, '{}', 1;\n", miss(i)))
+                    .collect();
+                let sql = format!(
+                    "BEGIN TRY\nBEGIN TRANSACTION;\n{body}COMMIT TRANSACTION;\nEND TRY\n\
+                     BEGIN CATCH\nIF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;"
+                );
+                c.run(&sql).await.map(|_| ())
+            }
+            Self::Sqlite(c) => c.save(stmts.to_vec(), miss).await,
+            _ => Err(Error::Other(format!("Editing isn't supported for {}", self.driver().name()))),
         }
     }
 
@@ -441,12 +540,16 @@ impl Session {
             Self::Mongo(c) => return c.fields(schema, table).await,
             Self::Sqlite(c) => return c.columns(schema, table).await,
             Self::Mssql(_) => format!(
-                "SELECT COLUMN_NAME, DATA_TYPE, CASE WHEN IS_NULLABLE = 'YES' THEN 1 ELSE 0 END \
-                 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t} \
-                 ORDER BY ORDINAL_POSITION"
+                "SELECT c.COLUMN_NAME, c.DATA_TYPE, CASE WHEN c.IS_NULLABLE = 'YES' THEN 1 ELSE 0 END, \
+                 CASE WHEN EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
+                 JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON k.CONSTRAINT_NAME = tc.CONSTRAINT_NAME AND k.TABLE_SCHEMA = tc.TABLE_SCHEMA \
+                 WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_SCHEMA = c.TABLE_SCHEMA AND tc.TABLE_NAME = c.TABLE_NAME \
+                 AND k.COLUMN_NAME = c.COLUMN_NAME) THEN 1 ELSE 0 END \
+                 FROM INFORMATION_SCHEMA.COLUMNS c WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {t} \
+                 ORDER BY c.ORDINAL_POSITION"
             ),
             Self::ClickHouse(_) => format!(
-                "SELECT name, type, type LIKE 'Nullable(%' FROM system.columns \
+                "SELECT name, type, type LIKE 'Nullable(%', is_in_primary_key FROM system.columns \
                  WHERE database = {s} AND table = {t} ORDER BY position"
             ),
         };
@@ -455,7 +558,7 @@ impl Session {
             .await?
             .rows
             .iter()
-            .map(|r| Column { name: cell(r, 0), data_type: cell(r, 1), nullable: truthy(r, 2) })
+            .map(|r| Column { name: cell(r, 0), data_type: cell(r, 1), nullable: truthy(r, 2), pk: truthy(r, 3) })
             .collect())
     }
 
@@ -551,7 +654,8 @@ async fn pg_tables(client: &Client, schema: &str) -> Result<Vec<Relation>> {
 async fn pg_columns(client: &Client, schema: &str, table: &str) -> Result<Vec<Column>> {
     let rows = client
         .query(
-            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull \
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
+             EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY (i.indkey)) \
              FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
@@ -561,7 +665,7 @@ async fn pg_columns(client: &Client, schema: &str, table: &str) -> Result<Vec<Co
         .await?;
     Ok(rows
         .iter()
-        .map(|r| Column { name: r.get(0), data_type: r.get(1), nullable: r.get(2) })
+        .map(|r| Column { name: r.get(0), data_type: r.get(1), nullable: r.get(2), pk: r.get(3) })
         .collect())
 }
 
@@ -578,34 +682,47 @@ mod tests {
     #[test]
     fn pages_per_dialect() {
         let f = BTreeMap::from([("name".to_string(), "o'k".to_string()), ("id".to_string(), "=7".to_string())]);
+        let none = BTreeMap::new();
+        let pg = |filters, where_sql, sort, limit, offset| Page { filters, where_sql, sort, limit, offset };
         assert_eq!(
-            page_query(Driver::Postgres, "public", "users", &f, None, 200, 0),
+            page_query(Driver::Postgres, "public", "users", &pg(&f, "", None, Some(200), 0)),
             "SELECT * FROM \"public\".\"users\" WHERE \"id\"::text = '7' AND \"name\"::text ILIKE '%o''k%' LIMIT 200 OFFSET 0;"
         );
         assert_eq!(
-            page_query(Driver::SqlServer, "dbo", "t", &BTreeMap::new(), None, 200, 400),
+            page_query(Driver::SqlServer, "dbo", "t", &pg(&none, "", None, Some(200), 400)),
             "SELECT * FROM \"dbo\".\"t\" ORDER BY (SELECT NULL) OFFSET 400 ROWS FETCH NEXT 200 ROWS ONLY;"
         );
-        assert!(page_query(Driver::ClickHouse, "db", "t", &f, None, 200, 0).contains("toString(\"name\") ILIKE '%o\\'k%'"));
         assert_eq!(
-            page_query(Driver::SqlServer, "dbo", "t", &BTreeMap::new(), Some(("id", true)), 200, 0),
+            page_query(Driver::SqlServer, "dbo", "t", &pg(&none, "", Some(("id", true)), Some(200), 0)),
             "SELECT * FROM \"dbo\".\"t\" ORDER BY \"id\" DESC OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY;"
         );
-        assert!(page_query(Driver::Postgres, "s", "t", &f, Some(("name", false)), 200, 0).ends_with("ORDER BY \"name\" LIMIT 200 OFFSET 0;"));
-        assert_eq!(page_query(Driver::Redis, "keys", "a b", &f, None, 200, 0), "KEYVIEW \"a b\"");
-        assert!(page_query(Driver::Sqlite, "main", "t", &f, None, 200, 0).contains("CAST(\"name\" AS TEXT) LIKE '%o''k%'"));
+        assert_eq!(page_query(Driver::SqlServer, "dbo", "t", &pg(&none, "", None, None, 0)), "SELECT * FROM \"dbo\".\"t\";");
+        assert!(page_query(Driver::Postgres, "s", "t", &pg(&f, "", Some(("name", false)), Some(200), 0)).ends_with("ORDER BY \"name\" LIMIT 200 OFFSET 0;"));
+        assert!(page_query(Driver::ClickHouse, "db", "t", &pg(&f, "", None, Some(200), 0)).contains("toString(\"name\") ILIKE '%o\\'k%'"));
+        assert_eq!(page_query(Driver::Redis, "keys", "a b", &pg(&f, "", None, Some(200), 0)), "KEYVIEW \"a b\"");
+        assert!(page_query(Driver::Sqlite, "main", "t", &pg(&f, "", None, Some(200), 0)).contains("CAST(\"name\" AS TEXT) LIKE '%o''k%'"));
+        assert_eq!(
+            count_query(Driver::Sqlite, "main", "t", &pg(&f, "id > 5 OR x", None, Some(200), 0)).unwrap(),
+            "SELECT COUNT(*) FROM \"main\".\"t\" WHERE (id > 5 OR x) AND CAST(\"id\" AS TEXT) = '7' AND CAST(\"name\" AS TEXT) LIKE '%o''k%';"
+        );
     }
 
     #[test]
-    fn builds_cell_updates() {
+    fn builds_changes() {
         let cols = ["id".to_string(), "name".to_string()];
         let row = [Some("7".to_string()), None];
+        let sql = |d, keys: &[usize], c: &Change| change_sql(d, "s", "t", &cols, keys, c);
+        let upd = Change::Update(&row, vec![(1, Some("o'k"))]);
         assert_eq!(
-            update_query(Driver::Postgres, "public", "t", &cols, &row, 1, Some("o'k")).unwrap(),
-            "UPDATE \"public\".\"t\" SET \"name\" = 'o''k' WHERE ctid = (SELECT ctid FROM \"public\".\"t\" WHERE \"id\"::text = '7' AND \"name\" IS NULL LIMIT 1);"
+            sql(Driver::Postgres, &[], &upd).unwrap(),
+            "UPDATE \"s\".\"t\" SET \"name\" = 'o''k' WHERE ctid = (SELECT ctid FROM \"s\".\"t\" WHERE \"id\"::text = '7' AND \"name\" IS NULL LIMIT 1);"
         );
-        assert!(update_query(Driver::SqlServer, "dbo", "t", &cols, &row, 0, None).unwrap().starts_with("UPDATE TOP (1) \"dbo\".\"t\" SET \"id\" = NULL WHERE"));
-        assert!(update_query(Driver::MongoDb, "d", "c", &cols, &row, 0, None).is_none());
+        assert_eq!(sql(Driver::Postgres, &[0], &upd).unwrap(), "UPDATE \"s\".\"t\" SET \"name\" = 'o''k' WHERE \"id\" = '7';");
+        assert!(sql(Driver::SqlServer, &[], &Change::Delete(&row)).unwrap().starts_with("DELETE TOP (1) FROM \"s\".\"t\" WHERE"));
+        assert!(sql(Driver::Sqlite, &[], &Change::Delete(&row)).unwrap().contains("WHERE rowid = (SELECT rowid"));
+        assert_eq!(sql(Driver::Sqlite, &[0], &Change::Insert(vec![(1, None)])).unwrap(), "INSERT INTO \"s\".\"t\" (\"name\") VALUES (NULL);");
+        assert_eq!(sql(Driver::Postgres, &[0], &Change::Insert(vec![])).unwrap(), "INSERT INTO \"s\".\"t\" DEFAULT VALUES;");
+        assert!(sql(Driver::MongoDb, &[], &upd).is_none());
     }
 
     #[test]
@@ -631,7 +748,7 @@ mod tests {
         let cfg = Config {
             driver: Driver::Postgres,
             host: "localhost".into(),
-            port: 5432,
+            port: std::env::var("DBRUST_TEST_PG_PORT").map_or(5432, |p| p.parse().unwrap()),
             user,
             password: std::env::var("DBRUST_TEST_PG_PASSWORD").unwrap_or_default(),
             dbname: "postgres".into(),
@@ -647,5 +764,22 @@ mod tests {
         }
         let err = s.run("SELECT * FROM no_such_table_xyz").await.unwrap_err();
         assert!(err.to_string().contains("no_such_table_xyz"), "{err}");
+
+        // Grid save: all-or-nothing, and a change matching no row aborts the whole batch.
+        s.run("DROP TABLE IF EXISTS dbrust_t; CREATE TABLE dbrust_t (id int PRIMARY KEY, name text); INSERT INTO dbrust_t VALUES (1, 'a'), (2, 'b')").await.unwrap();
+        let cols = ["id".to_string(), "name".to_string()];
+        let row1 = [Some("1".to_string()), Some("a".to_string())];
+        let sql = |keys: &[usize], c: &Change| change_sql(Driver::Postgres, "public", "dbrust_t", &cols, keys, c).unwrap();
+        let upd = sql(&[0], &Change::Update(&row1, vec![(1, Some("it's"))]));
+        let gone = sql(&[0], &Change::Delete(&[Some("9".into()), None]));
+        let err = s.save(&[upd.clone(), gone]).await.unwrap_err();
+        assert!(err.to_string().contains("change 2 matched no row"), "{err}");
+        let names = "SELECT name FROM dbrust_t ORDER BY id";
+        assert_eq!(s.run(names).await.unwrap().rows[0][0].as_deref(), Some("a"));
+        let ins = sql(&[0], &Change::Insert(vec![(0, Some("3"))]));
+        let del = sql(&[], &Change::Delete(&[Some("2".into()), Some("b".into())]));
+        s.save(&[upd, ins, del]).await.unwrap();
+        assert_eq!(s.run(names).await.unwrap().rows, vec![vec![Some("it's".into())], vec![None]]);
+        s.run("DROP TABLE dbrust_t").await.unwrap();
     }
 }

@@ -87,6 +87,10 @@ impl Profile {
     }
 
     pub fn load_password(&self) -> String {
+        // SQLite has no password: don't wake the keyring (it can block without a Secret Service).
+        if self.driver == Driver::Sqlite {
+            return String::new();
+        }
         keyring::Entry::new(KEYRING_SERVICE, &self.key())
             .and_then(|e| e.get_password())
             .unwrap_or_default()
@@ -94,6 +98,9 @@ impl Profile {
 
     /// Saves or forgets the password depending on `save_password`.
     pub fn store_password(&self, password: &str) -> keyring::Result<()> {
+        if self.driver == Driver::Sqlite {
+            return Ok(());
+        }
         let entry = keyring::Entry::new(KEYRING_SERVICE, &self.key())?;
         if self.save_password {
             return entry.set_password(password);

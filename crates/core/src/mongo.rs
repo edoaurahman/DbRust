@@ -2,7 +2,6 @@
 //! The editor takes mongosh-style calls (`db.users.find({"age": {"$gt": 30}})`)
 //! or a raw JSON command (`{"ping": 1}`); arguments are Extended JSON.
 
-use std::collections::BTreeMap;
 
 use futures_util::TryStreamExt;
 use mongodb::{
@@ -95,7 +94,7 @@ impl Conn {
                 match seen.iter_mut().find(|c| c.name == *k) {
                     Some(c) if !c.data_type.split(" | ").any(|t| t == ty) => c.data_type = format!("{} | {ty}", c.data_type),
                     Some(_) => {}
-                    None => seen.push(Column { name: k.clone(), data_type: ty, nullable: true }),
+                    None => seen.push(Column { name: k.clone(), data_type: ty, nullable: true, pk: k == "_id" }),
                 }
             }
         }
@@ -171,9 +170,11 @@ impl Conn {
     }
 }
 
-/// Data tab query: per-field filters (plain = case-insensitive regex substring, `=v` = exact).
-pub fn page(db: &str, coll: &str, filters: &BTreeMap<String, String>, sort: Option<(&str, bool)>, limit: u64, offset: u64) -> String {
-    let cond: serde_json::Map<String, Value> = filters
+/// Data tab filter: the raw JSON filter bar ANDed with per-field filters
+/// (plain = case-insensitive regex substring, `=v` = exact).
+fn filter(p: &crate::Page) -> Value {
+    let mut cond: serde_json::Map<String, Value> = p
+        .filters
         .iter()
         .filter(|(_, v)| !v.is_empty())
         .map(|(k, v)| {
@@ -188,13 +189,31 @@ pub fn page(db: &str, coll: &str, filters: &BTreeMap<String, String>, sort: Opti
             (k.clone(), cond)
         })
         .collect();
-    let sort = sort.map_or(String::new(), |(k, desc)| format!(".sort({})", serde_json::json!({ k: if desc { -1 } else { 1 } })));
-    format!(
-        "db.getSiblingDB({}).getCollection({}).find({}){sort}.skip({offset}).limit({limit})",
-        Value::String(db.into()),
-        Value::String(coll.into()),
-        Value::Object(cond)
-    )
+    // An invalid filter-bar document is kept as text: the server then reports the error.
+    let raw = p.where_sql.trim();
+    if !raw.is_empty() {
+        let extra = parse_json(raw).unwrap_or_else(|_| Value::String(raw.into()));
+        cond = match cond.is_empty() {
+            true => return extra,
+            false => [("$and".to_string(), Value::Array(vec![extra, Value::Object(cond)]))].into_iter().collect(),
+        };
+    }
+    Value::Object(cond)
+}
+
+fn target(db: &str, coll: &str) -> String {
+    format!("db.getSiblingDB({}).getCollection({})", Value::String(db.into()), Value::String(coll.into()))
+}
+
+pub fn page(db: &str, coll: &str, p: &crate::Page) -> String {
+    let sort = p.sort.map_or(String::new(), |(k, desc)| format!(".sort({})", serde_json::json!({ k: if desc { -1 } else { 1 } })));
+    // A huge limit stands for "all" (find without .limit() stops at DEFAULT_LIMIT).
+    let limit = p.limit.unwrap_or(i64::MAX as u64);
+    format!("{}.find({}){sort}.skip({}).limit({limit})", target(db, coll), filter(p), p.offset)
+}
+
+pub fn count(db: &str, coll: &str, p: &crate::Page) -> String {
+    format!("{}.countDocuments({})", target(db, coll), filter(p))
 }
 
 fn regex_escape(s: &str) -> String {
@@ -348,6 +367,7 @@ fn take_args(s: &str) -> Option<(Vec<Value>, &str)> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     #[test]
     fn parses_mongosh_calls() {
@@ -367,11 +387,16 @@ mod tests {
     #[test]
     fn page_round_trips_through_parser() {
         let f = BTreeMap::from([("name".to_string(), "a.b".to_string()), ("age".to_string(), "=7".to_string())]);
-        let q = page("shop", "my coll", &f, Some(("age", true)), 200, 400);
+        let p = crate::Page { filters: &f, sort: Some(("age", true)), limit: Some(200), offset: 400, ..Default::default() };
+        let q = page("shop", "my coll", &p);
         let c = parse_call(&q).unwrap();
         assert_eq!(c.sort, Some(json!({"age": -1})));
         assert_eq!((c.db.as_deref(), c.coll.as_str(), c.skip, c.limit), (Some("shop"), "my coll", Some(400), Some(200)));
         assert_eq!(c.args[0], json!({"age": {"$in": [7, "7"]}, "name": {"$regex": "a\\.b", "$options": "i"}}));
+        let p = crate::Page { filters: &f, where_sql: r#"{"x": 1}"#, ..Default::default() };
+        let c = parse_call(&count("shop", "c", &p)).unwrap();
+        assert_eq!(c.method, "countDocuments");
+        assert_eq!(c.args[0]["$and"][0], json!({"x": 1}));
     }
 
     #[test]

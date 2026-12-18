@@ -4,8 +4,10 @@ mod appearance;
 mod complete;
 mod connection;
 mod er;
+mod export;
 mod grid;
 mod navigator;
+mod pending;
 mod tabs;
 mod worker;
 
@@ -92,6 +94,8 @@ struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    /// Tab id waiting for "discard unsaved changes?" before closing.
+    closing: Option<u64>,
     status: String,
 }
 
@@ -128,6 +132,7 @@ impl App {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            closing: None,
             status: String::new(),
         };
         app.appearance = cc.storage.and_then(|s| eframe::get_value(s, appearance::KEY)).unwrap_or_default();
@@ -312,6 +317,30 @@ impl App {
                 }
                 continue;
             }
+            if let Reply::Saved(tab, r) = reply {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.out.saved(r);
+                }
+                continue;
+            }
+            if let Reply::Counted(tab, sql, r) = reply {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
+                    let t = &mut self.tabs[i];
+                    t.out.counted(sql, r);
+                    if std::mem::take(&mut t.out.goto_last) && t.goto_last() {
+                        let prev = std::mem::replace(&mut self.active, i);
+                        self.execute();
+                        self.active = prev;
+                    }
+                }
+                continue;
+            }
+            if let Reply::Note(tab, r) = reply {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.out.note(r);
+                }
+                continue;
+            }
             if let Reply::Result(tab, r) = reply {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                     t.out.finish(r);
@@ -348,7 +377,7 @@ impl App {
                         }
                     }
                 }
-                Reply::Result(..) | Reply::Er(..) | Reply::Test(_) => unreachable!("handled above"),
+                Reply::Result(..) | Reply::Saved(..) | Reply::Counted(..) | Reply::Note(..) | Reply::Er(..) | Reply::Test(_) => unreachable!("handled above"),
             }
         }
     }
@@ -458,7 +487,7 @@ impl App {
                             connected: c.connected,
                             connecting: c.connecting,
                             active_db: &c.profile.dbname,
-                            databases: c.profile.show_all.then_some(c.databases.as_slice()),
+                            databases: (c.profile.show_all && !c.databases.is_empty()).then_some(c.databases.as_slice()),
                             schemas: &c.schemas,
                         };
                         (c.id, ui.push_id(c.id, |ui| navigator::show(ui, &tree)).inner)
@@ -517,7 +546,7 @@ impl App {
             }
             Nav::Select(s, t) => {
                 let driver = self.conn(id).map_or_else(Default::default, |c| c.profile.driver);
-                let sql = dbrust_core::page_query(driver, &s, &t, &BTreeMap::new(), None, tabs::PAGE, 0);
+                let sql = dbrust_core::page_query(driver, &s, &t, &dbrust_core::Page { limit: Some(tabs::PAGE), ..Default::default() });
                 self.add_tab(id, Kind::Sql(sql));
             }
         }
@@ -530,8 +559,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (i, tab) in self.tabs.iter().enumerate() {
                 let conn = self.conn(tab.conn).map_or("<N/A>".into(), |c| c.profile.title());
+                let dirty = if tab.dirty() { "● " } else { "" };
                 let r = ui
-                    .selectable_label(i == self.active, tab.label())
+                    .selectable_label(i == self.active, format!("{dirty}{}", tab.label()))
                     .on_hover_text(conn);
                 if r.clicked() {
                     self.active = i;
@@ -544,8 +574,38 @@ impl App {
                 ui.separator();
             }
         });
-        if let Some(i) = close {
-            self.close_tab(i);
+        match close {
+            Some(i) if self.tabs[i].dirty() => self.closing = Some(self.tabs[i].id),
+            Some(i) => self.close_tab(i),
+            None => {}
+        }
+        let Some(id) = self.closing else { return };
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            self.closing = None;
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::unique("close_dirty")).show(ui.ctx(), |ui| {
+            ui.heading("Unsaved changes");
+            ui.label(format!("{} has {} unsaved change(s).", self.tabs[i].label(), self.tabs[i].out.pending.count()));
+            ui.horizontal(|ui| {
+                if ui.button("Discard and close").clicked() {
+                    return Some(true);
+                }
+                ui.button("Keep editing").clicked().then_some(false)
+            })
+            .inner
+        });
+        match modal.inner {
+            Some(true) => {
+                self.closing = None;
+                self.close_tab(i);
+            }
+            Some(false) => {
+                self.closing = None;
+                self.active = i;
+            }
+            None if modal.should_close() => self.closing = None,
+            None => {}
         }
     }
 
@@ -555,32 +615,62 @@ impl App {
         let tab = &mut self.tabs[self.active];
         let conn = tab.conn;
         let empty = BTreeMap::new();
-        let schemas = self.conns.iter().find(|c| c.id == conn).map_or(&empty, |c| &c.schemas);
+        let c = self.conns.iter().find(|c| c.id == conn);
+        let schemas = c.map_or(&empty, |c| &c.schemas);
+        let driver = c.map_or_else(Default::default, |c| c.profile.driver);
+        let live = c.is_some_and(|c| c.connected).then_some(driver);
         let cols = match &tab.kind {
             Kind::Table { schema, table, .. } => schemas.get(schema).and_then(|s| s.columns.get(table)),
             Kind::Sql(_) | Kind::Er(_) => None,
         };
-        match tab.ui(ui, cols.map(Vec::as_slice), schemas) {
+        match tab.ui(ui, live, cols.map(Vec::as_slice), schemas) {
             Some(Action::Execute) => self.execute(),
-            Some(Action::Edit(r, c, v)) => {
-                let driver = self.conn(conn).map_or_else(Default::default, |c| c.profile.driver);
+            Some(Action::Save(stmts)) => {
                 let tab = &mut self.tabs[self.active];
-                let sql = match (&tab.kind, &tab.out.result) {
-                    (Kind::Table { schema, table, .. }, Some(res)) => res.rows.get(r).and_then(|row| {
-                        dbrust_core::update_query(driver, schema, table, &res.columns, row, c, v.as_deref())
-                    }),
-                    _ => None,
-                };
-                // UPDATE + page reload in one batch, so the grid shows what was actually saved.
-                // ponytail: an UPDATE matching 0 rows isn't reported; the reloaded value just stays.
-                match sql.zip(tab.query(driver)) {
-                    Some((upd, page)) if !tab.out.busy => {
-                        tab.out.busy = true;
-                        self.worker.send(conn, Cmd::Run(tab.id, format!("{upd}\n{page}")));
-                    }
-                    Some(_) => {}
-                    None => self.status = format!("Inline editing isn't supported for {}", driver.name()),
+                if let Some(page) = tab.query(driver).filter(|_| !tab.out.busy && !stmts.is_empty()) {
+                    tab.out.busy = true;
+                    self.worker.send(conn, Cmd::Save(tab.id, stmts, page));
                 }
+            }
+            Some(Action::Count) => {
+                let tab = &mut self.tabs[self.active];
+                if let Some(sql) = tab.count_query(driver).filter(|_| live.is_some()) {
+                    self.worker.send(conn, Cmd::Count(tab.id, sql));
+                } else {
+                    tab.out.goto_last = false;
+                }
+            }
+            Some(Action::FetchMore) => {
+                let tab = &mut self.tabs[self.active];
+                if let Some(sql) = tab.more_query(driver).filter(|_| live.is_some() && !tab.out.busy) {
+                    (tab.out.busy, tab.out.appending) = (true, true);
+                    self.worker.send(conn, Cmd::Run(tab.id, sql));
+                }
+            }
+            Some(Action::Export(format)) => {
+                let tab = &self.tabs[self.active];
+                // Table data: every row the filters match. Script: the rows on screen.
+                let sql = tab.all_query(driver).filter(|_| live.is_some());
+                let rows = tab.out.result.clone();
+                let (id, name) = (tab.id, tab.export_name());
+                let (tx, ctx) = (self.worker.sender(), ui.ctx().clone());
+                // The save dialog blocks: run it off the UI thread.
+                std::thread::spawn(move || {
+                    let Some(path) = export::save_dialog(&format!("{name}.{}", format.ext())) else { return };
+                    match (sql, rows) {
+                        (Some(sql), _) => drop(tx.send((conn, Cmd::Export(id, sql, format, path, name)))),
+                        (None, Some(q)) => {
+                            let rows: Vec<export::Row> = q.rows.iter().map(|r| r.iter().map(Option::as_deref).collect()).collect();
+                            let text = export::render(format, &q.columns, &rows, &name);
+                            let note = std::fs::write(&path, text)
+                                .map(|()| format!("✔ Exported {} row(s) to {}", q.rows.len(), path.display()))
+                                .map_err(|e| format!("Export failed: {e}"));
+                            let _ = tx.send((conn, Cmd::Note(id, note)));
+                        }
+                        (None, None) => {}
+                    }
+                    ctx.request_repaint();
+                });
             }
             Some(Action::LoadEr(schema)) => {
                 let tab = &mut self.tabs[self.active];

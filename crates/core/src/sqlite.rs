@@ -49,6 +49,20 @@ impl Conn {
         .await
     }
 
+    /// Grid edits in one transaction (rolled back on drop if any statement fails).
+    pub async fn save(&self, stmts: Vec<String>, miss: impl Fn(usize) -> String + Send + 'static) -> Result<()> {
+        self.with(move |c| {
+            let tx = c.unchecked_transaction()?;
+            for (i, s) in stmts.iter().enumerate() {
+                if tx.execute(s, [])? != 1 {
+                    return Err(Error::Other(miss(i)));
+                }
+            }
+            Ok(tx.commit()?)
+        })
+        .await
+    }
+
     /// Runs every statement; the last one that returns rows wins (like the other drivers).
     pub async fn run(&self, sql: &str) -> Result<QueryResult> {
         let sql = sql.to_owned();
@@ -95,12 +109,12 @@ impl Conn {
 
     pub async fn columns(&self, schema: &str, table: &str) -> Result<Vec<Column>> {
         let sql = format!(
-            "SELECT name, type, \"notnull\" = 0 FROM pragma_table_info({}, {}) ORDER BY cid",
+            "SELECT name, type, \"notnull\" = 0, pk > 0 FROM pragma_table_info({}, {}) ORDER BY cid",
             lit(table),
             lit(schema)
         );
         let r = self.run(&sql).await?;
-        Ok(r.rows.iter().map(|r| Column { name: crate::cell(r, 0), data_type: crate::cell(r, 1), nullable: crate::truthy(r, 2) }).collect())
+        Ok(r.rows.iter().map(|r| Column { name: crate::cell(r, 0), data_type: crate::cell(r, 1), nullable: crate::truthy(r, 2), pk: crate::truthy(r, 3) }).collect())
     }
 
     /// Rows of (table, column, type, pk, ref_table, ref_column) for the ER diagram.
@@ -171,6 +185,16 @@ mod tests {
         let r = s.run("UPDATE users SET name = name || '!'; DELETE FROM users WHERE id = 2").await.unwrap();
         assert_eq!(r.affected, Some(1));
         assert!(s.run("SELECT * FROM nope").await.unwrap_err().to_string().contains("no such table"));
+        assert!(c[0].pk && !c[1].pk);
+
+        // Grid save is all-or-nothing: a statement matching no row rolls back the earlier ones.
+        let miss = |i| format!("miss {i}");
+        let ok = "UPDATE users SET name = 'x' WHERE id = 1".to_string();
+        let err = s.save(vec![ok.clone(), "DELETE FROM users WHERE id = 99".into()], miss).await.unwrap_err();
+        assert_eq!(err.to_string(), "miss 1");
+        assert_eq!(s.run("SELECT name FROM users").await.unwrap().rows[0][0].as_deref(), Some("Ana!"));
+        s.save(vec![ok], miss).await.unwrap();
+        assert_eq!(s.run("SELECT name FROM users").await.unwrap().rows[0][0].as_deref(), Some("x"));
 
         let er = crate::group_er(&s.er_rows("main").await.unwrap());
         let posts = er.iter().find(|t| t.name == "posts").unwrap();

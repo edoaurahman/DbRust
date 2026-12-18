@@ -23,6 +23,14 @@ pub enum Cmd {
     Columns(String, String),
     /// Tab id + schema.
     Er(u64, String),
+    /// Tab id, edit statements (one transaction), then the page query to reload.
+    Save(u64, Vec<String>, String),
+    /// Tab id + COUNT query (the reply carries the query back, to match it later).
+    Count(u64, String),
+    /// Tab id, query, then render the rows in this format and write them to the path.
+    Export(u64, String, crate::export::Format, std::path::PathBuf, String),
+    /// Echo a status note back to a tab (used by off-thread work like file writes).
+    Note(u64, Result<String, String>),
 }
 
 pub enum Reply {
@@ -33,6 +41,11 @@ pub enum Reply {
     Columns(String, String, Vec<Column>),
     Result(u64, RunResult),
     Er(u64, Result<Vec<ErTable>, String>),
+    /// Save outcome; Ok carries the reloaded page.
+    Saved(u64, Result<RunResult, String>),
+    Counted(u64, String, Result<u64, String>),
+    /// Status line text for the tab.
+    Note(u64, Result<String, String>),
     Test(Result<String, String>),
     Error(String),
 }
@@ -46,6 +59,9 @@ pub struct Worker {
     pub rx: mpsc::Receiver<(ConnId, Reply)>,
 }
 
+/// Cloneable handle for sending commands from other threads.
+pub type Sender = tokio::sync::mpsc::UnboundedSender<(ConnId, Cmd)>;
+
 impl Worker {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -56,6 +72,10 @@ impl Worker {
                 .block_on(serve(cmd_rx, reply_tx, ctx));
         });
         Self { tx, rx }
+    }
+
+    pub fn sender(&self) -> Sender {
+        self.tx.clone()
     }
 
     pub fn send(&self, conn: ConnId, cmd: Cmd) {
@@ -103,6 +123,7 @@ async fn serve(
                     reply(Reply::Test(r.await.map_err(|e| e.to_string())));
                 });
             }
+            Cmd::Note(id, note) => reply(Reply::Note(id, note)),
             Cmd::Disconnect => {
                 sessions.lock().unwrap().remove(&conn);
             }
@@ -111,6 +132,9 @@ async fn serve(
                     reply(match cmd {
                         Cmd::Run(id, _) => Reply::Result(id, Err("Not connected".into())),
                         Cmd::Er(id, _) => Reply::Er(id, Err("Not connected".into())),
+                        Cmd::Save(id, ..) => Reply::Saved(id, Err("Not connected".into())),
+                        Cmd::Count(id, sql) => Reply::Counted(id, sql, Err("Not connected".into())),
+                        Cmd::Export(id, ..) => Reply::Note(id, Err("Not connected".into())),
                         _ => Reply::Error("Not connected".into()),
                     });
                     continue;
@@ -143,6 +167,37 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
                 r.map(|r| (r, start.elapsed())).map_err(|e| e.to_string()),
             )
         }
+        Cmd::Save(id, stmts, reload) => {
+            let r = match s.save(&stmts).await {
+                Ok(()) => {
+                    let start = Instant::now();
+                    Ok(s.run(&reload).await.map(|r| (r, start.elapsed())).map_err(|e| e.to_string()))
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            Reply::Saved(id, r)
+        }
+        Cmd::Count(id, sql) => {
+            let r = s.run(&sql).await.map_err(|e| e.to_string()).and_then(|r| {
+                let cell = r.rows.first().and_then(|row| row.first().cloned().flatten());
+                // Mongo's countDocuments comes back as {"count": n}.
+                cell.and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| "unexpected count result".to_string())
+            });
+            Reply::Counted(id, sql, r)
+        }
+        Cmd::Export(id, sql, format, path, table) => {
+            let r = match s.run(&sql).await {
+                Ok(q) => {
+                    let rows: Vec<crate::export::Row> = q.rows.iter().map(|r| r.iter().map(Option::as_deref).collect()).collect();
+                    let text = crate::export::render(format, &q.columns, &rows, &table);
+                    std::fs::write(&path, text)
+                        .map(|()| format!("✔ Exported {} row(s) to {}", q.rows.len(), path.display()))
+                        .map_err(|e| format!("Export failed: {e}"))
+                }
+                Err(e) => Err(format!("Export failed: {e}")),
+            };
+            Reply::Note(id, r)
+        }
         Cmd::Er(id, schema) => Reply::Er(id, s.er(&schema).await.map_err(|e| e.to_string())),
         Cmd::Schemas => Reply::Schemas(s.schemas().await?),
         Cmd::Databases => Reply::Databases(s.databases().await?),
@@ -154,6 +209,6 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
             let c = s.columns(&schema, &table).await?;
             Reply::Columns(schema, table, c)
         }
-        Cmd::Connect(_) | Cmd::Test(_) | Cmd::Disconnect => unreachable!("handled in serve"),
+        Cmd::Connect(_) | Cmd::Test(_) | Cmd::Disconnect | Cmd::Note(..) => unreachable!("handled in serve"),
     })
 }

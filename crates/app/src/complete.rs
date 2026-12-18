@@ -211,7 +211,7 @@ mod tests {
         };
         s.columns.insert(
             "users".into(),
-            vec![Column { name: "email".into(), data_type: "text".into(), nullable: true }],
+            vec![Column { name: "email".into(), data_type: "text".into(), nullable: true, pk: false }],
         );
         BTreeMap::from([("public".into(), s), ("audit".into(), Schema::default())])
     }
