@@ -1,59 +1,90 @@
-# DbRust
+<p align="center">
+  <img src="packaging/dbrust.png" width="112" alt="DbRust logo">
+</p>
 
-Lightweight database desktop client (PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB, SQLite) written in Rust (egui). A fast alternative to DBeaver.
+<h1 align="center">DbRust</h1>
 
-## Features (MVP)
-DBeaver-like layout: toolbar, Database Navigator, tabbed editors, status bar.
-- Connect dialog, profile remembered; password optional in OS keyring (Secret Service / Keychain / Credential Manager)
-- Navigator: connection → Schemas → schema → Tables/Views → columns (lazy loaded); right-click: Open / Generate SELECT
-- SQL Editor tabs (Ctrl+] new, Ctrl+Enter execute), resizable results pane
-- SQL syntax highlight; autocomplete for keywords, schemas, tables, columns, `alias.` (Ctrl+Space, ↑↓, Enter/Tab, Esc)
-- Persistent: connection (named), open tabs + scripts, tree expand state, auto-reconnect on startup; Test Connection
-- Table tabs (double-click): Properties (columns) and Data
-- DBeaver-style data editor (Postgres, SQL Server, SQLite): edit cells in place, paste from Excel, add / duplicate / delete rows; changes stay pending until Save (one transaction) or Cancel; Ctrl+S, Ctrl+Z
-- Paging (first / last with row count, page size, fetch more, fetch all), SQL filter bar with history, per-column filters, click-to-sort
-- Grid / Text / Record views, value panel (pretty JSON), Copy as and Export: CSV, TSV, JSON, SQL INSERT, Markdown
-- Drivers: PostgreSQL, SQL Server (TDS), ClickHouse (HTTP 8123), Redis (keys in navigator; editor runs commands one per line, e.g. `HGETALL user:1`), MongoDB (databases → collections; editor takes mongosh-style `db.users.find({"age": {"$gt": 30}})` or a JSON command; or connect by connection string `mongodb://user:pass@host:27017/` (password moved to OS keyring)), SQLite (open a `.db` file, Browse… via zenity/kdialog; ER diagram from foreign keys)
-- Import connections from DBeaver (passwords decrypted)
-- Appearance (⚙ in toolbar): System / Light / Dark theme and accent colour, remembered
-- ER diagram per schema (right-click schema → ER Diagram): PK/FK, draggable tables, scroll to zoom
+<p align="center">
+  <b>A fast, lightweight database client — a native DBeaver alternative written in Rust.</b><br>
+  PostgreSQL · SQL Server · SQLite · MongoDB · ClickHouse · Redis
+</p>
+
+<p align="center">
+  <a href="https://github.com/edoaurahman/DbRust/releases/latest"><img src="https://img.shields.io/github/v/release/edoaurahman/DbRust?color=e8743b" alt="Release"></a>
+  <a href="https://aur.archlinux.org/packages/dbrust-bin"><img src="https://img.shields.io/aur/version/dbrust-bin?label=AUR&color=1793d1" alt="AUR"></a>
+  <a href="https://github.com/edoaurahman/DbRust/actions/workflows/build.yml"><img src="https://github.com/edoaurahman/DbRust/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platforms">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/edoaurahman/DbRust" alt="MIT"></a>
+</p>
+
+<p align="center"><img src="docs/data.png" alt="DbRust data editor: pending edits and a deleted row before Save"></p>
+
+DbRust is a single native binary (~30 MB, no JVM, no Electron) that starts instantly and stays light on memory.
+If you like DBeaver's layout but not its startup time, this is for you.
+
+## Why DbRust
+- **Instant start, low RAM**: Rust + [egui](https://github.com/emilk/egui), GPU-rendered, one binary.
+- **DBeaver-style workflow**: Database Navigator, tabbed SQL editors, Data / Properties / ER Diagram tabs.
+- **Spreadsheet-like data editor**: edit cells, paste from Excel, add / duplicate / delete rows. Changes stay pending until **Save** (one transaction) or **Cancel**, with Undo.
+- **Six databases in one app**: SQL and NoSQL.
+- **Import your DBeaver connections**, passwords included.
+
+## Features
+| | |
+|---|---|
+| **SQL editor** | Syntax highlight, autocomplete (keywords, schemas, tables, columns, `alias.`), Ctrl+Enter to run |
+| **Data editor** | In-place editing, bulk select, paste, Undo, SQL preview before Save (Postgres, SQL Server, SQLite) |
+| **Browse** | Paging, row count, fetch more / all, SQL filter bar with history, per-column filters, click-to-sort |
+| **Views** | Grid, Text, Record, value panel with pretty JSON |
+| **Export / Copy as** | CSV, TSV, JSON, SQL INSERT, Markdown |
+| **ER diagram** | Per schema, from foreign keys; drag tables, scroll to zoom |
+| **Connections** | Saved profiles, passwords in OS keyring, auto-reconnect, DBeaver import, connection strings |
+| **Appearance** | System / Light / Dark theme, accent colour |
+
+| Database | Browse | Query | Edit data |
+|---|:-:|:-:|:-:|
+| PostgreSQL | ✅ | ✅ | ✅ |
+| SQL Server | ✅ | ✅ | ✅ |
+| SQLite | ✅ | ✅ | ✅ |
+| MongoDB | ✅ | ✅ mongosh-style `db.users.find({...})` | — |
+| ClickHouse | ✅ | ✅ | — |
+| Redis | ✅ keys | ✅ commands | — |
+
+## Screenshots
+| SQL editor | ER diagram |
+|---|---|
+| ![SQL editor](docs/editor.png) | ![ER diagram](docs/er.png) |
+
+![Connection dialog](docs/connect.png)
 
 ## Install
-Arch Linux:
+**Arch Linux** (AUR)
 ```sh
-yay -S dbrust-bin   # prebuilt from GitHub releases
-yay -S dbrust       # or build from source
+yay -S dbrust-bin   # prebuilt
+yay -S dbrust       # build from source
 ```
-macOS (Apple Silicon) and Linux builds: [Releases](https://github.com/edoaurahman/DbRust/releases).
+
+**macOS (Apple Silicon) / Linux x86_64**: download from [Releases](https://github.com/edoaurahman/DbRust/releases/latest).
 The macOS app isn't notarized: right-click → Open the first time (or `xattr -dr com.apple.quarantine DbRust.app`).
 
-## Run
+**From source** (Rust stable)
 ```sh
 cargo run --release -p dbrust
 ```
 
-## macOS app bundle
+## Development
 ```sh
-scripts/build-app.sh          # -> dist/DbRust.app  (--open to launch it)
+cargo test                                   # unit tests
+DBRUST_TEST_PG_USER=postgres cargo test      # + live Postgres test
+scripts/build-app.sh                         # macOS: dist/DbRust.app
+scripts/release.sh 0.1.8                     # bump, tag, push; CI builds Linux + macOS; updates AUR
 ```
+- `crates/core`: connections, queries, metadata (no UI)
+- `crates/app`: egui UI; tokio runtime on a background thread (`worker`)
 
-## Test
-```sh
-cargo test                                                   # unit tests
-DBRUST_TEST_PG_USER=postgres cargo test    # + live server test
-```
-
-## Layout
-- `crates/core` — connection, query, metadata (no UI)
-- `crates/app` — egui UI (`navigator`, `tabs`, `grid`, `connection`); tokio runtime on background thread (`worker`)
-
-## Not yet
-TLS (Postgres/ClickHouse/Redis), editing for ClickHouse/Redis/MongoDB, Windows / Intel Mac builds.
-
-## Release
-```sh
-scripts/release.sh 0.1.1   # bump, tag, push; CI builds Linux + macOS into a GitHub release; updates AUR dbrust + dbrust-bin
-```
+## Roadmap
+TLS for Postgres / ClickHouse / Redis · data editing for MongoDB / ClickHouse · Windows and Intel Mac builds.
+Issues and PRs welcome.
 
 ## License
-MIT
+[MIT](LICENSE)
