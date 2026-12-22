@@ -30,6 +30,11 @@ pub enum Kind {
     Er(String),
 }
 
+/// Parsed CSV rows (None = empty cell).
+type Csv = Vec<Vec<Option<String>>>;
+/// New rows for `Pending::import`: per column, unset or a value.
+type NewRows = Vec<Vec<Option<Option<String>>>>;
+
 /// Page offset, sort, column filters and filter bar: what a Data-tab reload is asked to show.
 type Req = (u64, Option<(String, bool)>, BTreeMap<String, String>, String);
 
@@ -76,7 +81,7 @@ pub struct Output {
     pub fetched_size: u64,
     preview: Option<Vec<String>>,
     /// CSV picked off the UI thread, waiting to become pending rows.
-    pub import: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<Vec<Option<String>>>, String>>>>,
+    pub import: std::sync::Arc<std::sync::Mutex<Option<Result<Csv, String>>>>,
     /// "Execute script": one result per statement, and the one shown.
     pub results: Vec<(String, QueryResult)>,
     pub shown: usize,
@@ -950,7 +955,7 @@ fn view_bar(ui: &mut egui::Ui, out: &mut Output) -> Option<Action> {
 }
 
 /// CSV (header first) to pending rows in the grid's column order: (status, rows).
-fn csv_rows(columns: &[String], mut csv: Vec<Vec<Option<String>>>) -> ((bool, String), Vec<Vec<Option<Option<String>>>>) {
+fn csv_rows(columns: &[String], mut csv: Csv) -> ((bool, String), NewRows) {
     if csv.is_empty() {
         return ((true, "CSV is empty".into()), Vec::new());
     }
