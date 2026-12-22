@@ -13,7 +13,7 @@
   <a href="https://github.com/edoaurahman/DbRust/releases/latest"><img src="https://img.shields.io/github/v/release/edoaurahman/DbRust?color=e8743b" alt="Release"></a>
   <a href="https://aur.archlinux.org/packages/dbrust-bin"><img src="https://img.shields.io/aur/version/dbrust-bin?label=AUR&color=1793d1" alt="AUR"></a>
   <a href="https://github.com/edoaurahman/DbRust/actions/workflows/build.yml"><img src="https://github.com/edoaurahman/DbRust/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platforms">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey" alt="Platforms">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/edoaurahman/DbRust" alt="MIT"></a>
 </p>
 
@@ -32,13 +32,13 @@ If you like DBeaver's layout but not its startup time, this is for you.
 ## Features
 | | |
 |---|---|
-| **SQL editor** | Syntax highlight, autocomplete (keywords, schemas, tables, columns, `alias.`), Ctrl+Enter to run |
-| **Data editor** | In-place editing, bulk select, paste, Undo, SQL preview before Save (Postgres, SQL Server, SQLite) |
+| **SQL editor** | Syntax highlight, autocomplete (keywords, schemas, tables, columns, `alias.`), Ctrl+Enter runs the statement at the caret, Alt+X runs the whole script (one result tab per statement), Cancel, query history |
+| **Data editor** | In-place editing, bulk select, paste, Undo, SQL preview before Save, Import CSV |
 | **Browse** | Paging, row count, fetch more / all, SQL filter bar with history, per-column filters, click-to-sort |
 | **Views** | Grid, Text, Record, value panel with pretty JSON |
 | **Export / Copy as** | CSV, TSV, JSON, SQL INSERT, Markdown |
-| **ER diagram** | Per schema, from foreign keys; drag tables, scroll to zoom |
-| **Connections** | Saved profiles, passwords in OS keyring, auto-reconnect, DBeaver import, connection strings |
+| **Schema** | DDL tab, create / truncate / drop table templates, ER diagram from foreign keys |
+| **Connections** | SSL/TLS, SSH tunnel, saved profiles, passwords in OS keyring, auto-reconnect, DBeaver import, connection strings |
 | **Appearance** | System / Light / Dark theme, accent colour |
 
 | Database | Browse | Query | Edit data |
@@ -46,7 +46,7 @@ If you like DBeaver's layout but not its startup time, this is for you.
 | PostgreSQL | ✅ | ✅ | ✅ |
 | SQL Server | ✅ | ✅ | ✅ |
 | SQLite | ✅ | ✅ | ✅ |
-| MongoDB | ✅ | ✅ mongosh-style `db.users.find({...})` | — |
+| MongoDB | ✅ | ✅ mongosh-style `db.users.find({...})` | ✅ |
 | ClickHouse | ✅ | ✅ | — |
 | Redis | ✅ keys | ✅ commands | — |
 
@@ -64,8 +64,15 @@ yay -S dbrust-bin   # prebuilt
 yay -S dbrust       # build from source
 ```
 
-**macOS (Apple Silicon) / Linux x86_64**: download from [Releases](https://github.com/edoaurahman/DbRust/releases/latest).
+**macOS** (Homebrew, Apple Silicon + Intel)
+```sh
+brew tap edoaurahman/dbrust https://github.com/edoaurahman/DbRust
+brew install --cask dbrust
+```
+
+**Windows / macOS / Linux x86_64**: download from [Releases](https://github.com/edoaurahman/DbRust/releases/latest).
 The macOS app isn't notarized: right-click → Open the first time (or `xattr -dr com.apple.quarantine DbRust.app`).
+Windows SmartScreen may warn on first run (unsigned): More info → Run anyway.
 
 **From source** (Rust stable)
 ```sh
@@ -77,13 +84,13 @@ cargo run --release -p dbrust
 cargo test                                   # unit tests
 DBRUST_TEST_PG_USER=postgres cargo test      # + live Postgres test
 scripts/build-app.sh                         # macOS: dist/DbRust.app
-scripts/release.sh 0.1.8                     # bump, tag, push; CI builds Linux + macOS; updates AUR
+scripts/release.sh 0.1.8                     # bump, tag, push; CI builds Linux, macOS, Windows; updates AUR
 ```
 - `crates/core`: connections, queries, metadata (no UI)
 - `crates/app`: egui UI; tokio runtime on a background thread (`worker`)
 
 ## Roadmap
-TLS for Postgres / ClickHouse / Redis · data editing for MongoDB / ClickHouse · Windows and Intel Mac builds.
+ClickHouse data editing · MySQL / MariaDB · macOS notarization. See [CHANGELOG](CHANGELOG.md).
 Issues and PRs welcome.
 
 ## License

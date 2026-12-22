@@ -1,9 +1,9 @@
 # brew install --cask edoaurahman/dbrust/dbrust
 #   (after: brew tap edoaurahman/dbrust https://github.com/edoaurahman/DbRust)
-# version + sha256 are bumped on each release (sha256 of DbRust-<ver>-macos-universal.zip).
+# version + sha256 are set by scripts/release.sh on each release.
 cask "dbrust" do
   version "0.1.8"
-  sha256 :no_check
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000" # set by scripts/release.sh
 
   url "https://github.com/edoaurahman/DbRust/releases/download/v#{version}/DbRust-#{version}-macos-universal.zip"
   name "DbRust"
