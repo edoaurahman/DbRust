@@ -48,7 +48,7 @@ pub enum Driver {
 impl Driver {
     /// Data grid edits can be saved (see `change_sql`).
     pub fn editable(self) -> bool {
-        matches!(self, Self::Postgres | Self::SqlServer | Self::Sqlite)
+        matches!(self, Self::Postgres | Self::SqlServer | Self::Sqlite | Self::MongoDb)
     }
 
     pub const ALL: [Driver; 6] = [Self::Postgres, Self::SqlServer, Self::ClickHouse, Self::Redis, Self::MongoDb, Self::Sqlite];
@@ -425,6 +425,9 @@ pub fn change_sql(driver: Driver, schema: &str, table: &str, columns: &[String],
     if !driver.editable() {
         return None;
     }
+    if driver == Driver::MongoDb {
+        return mongo::change(schema, table, columns, keys, change);
+    }
     let from = format!("{}.{}", quote_ident(schema), quote_ident(table));
     let val = |v: Option<&str>| v.map_or("NULL".into(), |v| driver.lit(v));
     let set = |set: &[(usize, Option<&str>)]| {
@@ -528,6 +531,7 @@ impl Session {
                 c.run(&sql).await.map(|_| ())
             }
             Self::Sqlite(c) => c.save(stmts.to_vec(), miss).await,
+            Self::Mongo(c) => c.save(stmts, miss).await,
             _ => Err(Error::Other(format!("Editing isn't supported for {}", self.driver().name()))),
         }
     }
@@ -927,6 +931,20 @@ async fn mongo_live() {
     assert_eq!(r.rows.len(), 1, "{r:?}");
     let n = s.run(&count_query(Driver::MongoDb, "dbrust_test", "t", &p).unwrap()).await.unwrap();
     assert_eq!(n.rows[0][0].as_deref(), Some("1"));
+
+    // Grid edits: typed values kept, a miss reported.
+    let cols: Vec<String> = ["_id", "name", "n", "x"].map(String::from).into();
+    let row = [Some("2".into()), Some("b".into()), Some("7".into()), Some(r#"{"y":1}"#.into())];
+    let ch = |c: &Change| change_sql(Driver::MongoDb, "dbrust_test", "t", &cols, &[0], c).unwrap();
+    let upd = ch(&Change::Update(&row, vec![(1, Some("it's")), (2, Some("8")), (3, Some(r#"{"y":2}"#))]));
+    let ins = ch(&Change::Insert(vec![(0, Some("3")), (1, Some("c"))]));
+    let del = ch(&Change::Delete(&[Some("1".into()), None, None, None]));
+    s.save(&[upd, ins, del]).await.unwrap();
+    let r = s.run(r#"db.t.find({}).sort({"_id": 1})"#).await.unwrap();
+    assert_eq!(r.rows.len(), 2, "{r:?}");
+    assert_eq!(r.rows[0], vec![Some("2".into()), Some("it's".into()), Some("8".into()), Some(r#"{"y":2}"#.into())]);
+    let gone = ch(&Change::Delete(&[Some("99".into()), None, None, None]));
+    assert!(s.save(&[gone]).await.unwrap_err().to_string().contains("change 1 matched no row"));
     s.run(r#"{"dropDatabase": 1}"#).await.unwrap();
 }
 

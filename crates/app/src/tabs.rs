@@ -971,7 +971,7 @@ fn edit_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, e: &Editing, keys
     ui.horizontal(|ui| {
         let save = ui
             .add_enabled(dirty, egui::Button::new(format!("💾 Save ({n})")))
-            .on_hover_text("Save all changes in one transaction (Ctrl+S)");
+            .on_hover_text(if e.driver == Driver::MongoDb { "Save all changes, in order (Ctrl+S)" } else { "Save all changes in one transaction (Ctrl+S)" });
         if save.clicked() || (save_key && dirty) {
             out.saving = n;
             act = Some(Action::Save(statements(&out.pending)));
@@ -1008,11 +1008,14 @@ fn edit_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, e: &Editing, keys
         if keys.is_empty() && e.columns.is_some() {
             ui.weak("⚠ no primary key: rows are matched by all their values");
         }
+        if e.driver == Driver::MongoDb {
+            ui.weak("ℹ MongoDB: no multi-document transaction; values keep the cell's JSON type");
+        }
     });
     if let Some(sql) = &out.preview {
         let text = sql.join("\n");
         let modal = egui::Modal::new(id.with("preview")).show(ui.ctx(), |ui| {
-            ui.heading("Save will run (in one transaction)");
+            ui.heading(if e.driver == Driver::MongoDb { "Save will run (in order, stops at the first miss)" } else { "Save will run (in one transaction)" });
             egui::ScrollArea::both().max_height(400.0).max_width(800.0).show(ui, |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(&text).monospace()).selectable(true));
             });

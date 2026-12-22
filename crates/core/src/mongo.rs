@@ -108,6 +108,26 @@ impl Conn {
         Ok(seen)
     }
 
+    /// Grid save: each statement (from `change`) must hit exactly one document.
+    // ponytail: not atomic (multi-document transactions need a replica set); stops at the first miss.
+    pub async fn save(&self, stmts: &[String], miss: impl Fn(usize) -> String) -> Result<()> {
+        for (i, s) in stmts.iter().enumerate() {
+            let call = parse_call(s)?;
+            let coll = self.client.database(&call.db.clone().unwrap_or_else(|| self.db.clone())).collection::<Document>(&call.coll);
+            let arg = |i: usize| call.args.get(i).cloned().map_or_else(|| Ok(Document::new()), to_doc);
+            let n = match call.method.as_str() {
+                "updateOne" => coll.update_one(arg(0)?, arg(1)?).await?.matched_count,
+                "deleteOne" => coll.delete_one(arg(0)?).await?.deleted_count,
+                "insertOne" => coll.insert_one(arg(0)?).await.map(|_| 1)?,
+                m => return Err(Error::Other(format!("unexpected save statement: {m}"))),
+            };
+            if n != 1 {
+                return Err(Error::Other(miss(i)));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run(&self, text: &str) -> Result<QueryResult> {
         let text = text.trim().trim_end_matches(';').trim();
         if text.starts_with('{') {
@@ -210,6 +230,58 @@ fn filter(p: &crate::Page) -> Value {
         };
     }
     Value::Object(cond)
+}
+
+/// mongosh statement for one grid edit; rows are matched by `_id` (`keys` must hold it).
+pub fn change(db: &str, coll: &str, columns: &[String], keys: &[usize], c: &crate::Change) -> Option<String> {
+    let id = *keys.iter().find(|&&k| columns[k] == "_id")?;
+    let t = target(db, coll);
+    let fields = |orig: Option<&[Option<String>]>, set: &[(usize, Option<&str>)]| {
+        let m: serde_json::Map<String, Value> = set
+            .iter()
+            .map(|&(c, v)| (columns[c].clone(), typed(orig.and_then(|r| r.get(c).cloned().flatten()).as_deref(), v)))
+            .collect();
+        Value::Object(m)
+    };
+    Some(match c {
+        crate::Change::Update(row, set) => {
+            let set = fields(Some(row), set);
+            format!("{t}.updateOne({}, {})", id_filter(row.get(id)?.as_deref()), serde_json::json!({ "$set": set }))
+        }
+        crate::Change::Delete(row) => format!("{t}.deleteOne({})", id_filter(row.get(id)?.as_deref())),
+        crate::Change::Insert(set) => format!("{t}.insertOne({})", fields(None, set)),
+    })
+}
+
+/// `_id` as the grid shows it can be an ObjectId, a number or a string: match any of them.
+fn id_filter(v: Option<&str>) -> Value {
+    let Some(v) = v else { return serde_json::json!({ "_id": null }) };
+    let mut any = vec![Value::String(v.into())];
+    if v.len() == 24 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        any.push(serde_json::json!({ "$oid": v }));
+    }
+    if let Ok(n) = v.parse::<i64>() {
+        any.push(n.into());
+    }
+    serde_json::json!({ "_id": { "$in": any } })
+}
+
+/// Typed text keeps the type the cell had: numbers / booleans / objects stay JSON,
+/// ObjectIds and dates stay so; everything else is a string.
+// ponytail: a string field holding "123" is taken for a number; use the editor for such edge cases.
+fn typed(orig: Option<&str>, new: Option<&str>) -> Value {
+    let Some(new) = new else { return Value::Null };
+    let hex = |s: &str| s.len() == 24 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let date = |s: &str| chrono::DateTime::parse_from_rfc3339(s).is_ok();
+    match orig {
+        Some(o) if hex(o) && hex(new) => serde_json::json!({ "$oid": new }),
+        Some(o) if date(o) && date(new) => serde_json::json!({ "$date": new }),
+        Some(o) if serde_json::from_str::<Value>(o).is_ok_and(|v| !v.is_string()) => {
+            serde_json::from_str(new).unwrap_or_else(|_| Value::String(new.into()))
+        }
+        None => serde_json::from_str::<Value>(new).ok().filter(|v| !v.is_string()).unwrap_or_else(|| Value::String(new.into())),
+        _ => Value::String(new.into()),
+    }
 }
 
 fn target(db: &str, coll: &str) -> String {
@@ -379,6 +451,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn grid_edit_values() {
+        let oid = "65a1b2c3d4e5f60718293a4b";
+        assert_eq!(typed(Some(oid), Some(oid)), serde_json::json!({ "$oid": oid }));
+        assert_eq!(typed(Some("5"), Some("6.5")), serde_json::json!(6.5));
+        assert_eq!(typed(Some("true"), Some("false")), serde_json::json!(false));
+        assert_eq!(typed(Some("abc"), Some("123")), serde_json::json!("123"));
+        assert_eq!(typed(Some("x"), None), Value::Null);
+        assert_eq!(typed(None, Some("[1,2]")), serde_json::json!([1, 2]));
+        assert_eq!(id_filter(Some(oid)), serde_json::json!({ "_id": { "$in": [oid, { "$oid": oid }] } }));
+        assert_eq!(id_filter(Some("7")), serde_json::json!({ "_id": { "$in": ["7", 7] } }));
+    }
 
     #[test]
     fn parses_mongosh_calls() {
