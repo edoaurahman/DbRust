@@ -1,0 +1,22 @@
+# Tests + clippy on every push and pull request.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: check-${{ hashFiles('Cargo.lock') }}
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings

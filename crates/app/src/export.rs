@@ -162,29 +162,42 @@ pub fn parse_csv(text: &str) -> Vec<Vec<Option<String>>> {
     rows
 }
 
-/// Native "open file" dialog (zenity / kdialog). Blocks: call it off the UI thread.
+/// Native "open file" dialog. Blocks: call it off the UI thread.
+/// `filter` is zenity style: `"Label | *.a *.b"`.
 pub fn open_dialog(title: &str, filter: &str) -> Option<PathBuf> {
-    let tries: [(&str, Vec<String>); 2] = [
+    let globs = filter.split('|').nth(1).unwrap_or("*").trim();
+    let ps_filter = format!("{}|{}|All files|*.*", filter.split('|').next().unwrap_or("Files").trim(), globs.replace(' ', ";"));
+    dialog([
         ("zenity", vec!["--file-selection".into(), format!("--title={title}"), format!("--file-filter={filter}"), "--file-filter=All files | *".into()]),
-        ("kdialog", vec!["--getopenfilename".into(), ".".into(), filter.split('|').nth(1).unwrap_or("*").trim().into()]),
-    ];
-    for (cmd, args) in tries {
-        let Ok(out) = std::process::Command::new(cmd).args(&args).output() else { continue };
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        return (out.status.success() && !path.is_empty()).then(|| path.into());
-    }
-    None
+        ("kdialog", vec!["--getopenfilename".into(), ".".into(), format!("{globs}|{title}")]),
+        ("osascript", vec!["-e".into(), format!("POSIX path of (choose file with prompt {:?})", title)]),
+        ("powershell", ps(&format!("$d=New-Object System.Windows.Forms.OpenFileDialog;$d.Title='{}';$d.Filter='{}'", title.replace('\'', "''"), ps_filter))),
+    ])
 }
 
-/// Native "save as" dialog via zenity/kdialog. Blocks: call it off the UI thread.
-// ponytail: Linux only, like the SQLite "open" picker; add the `rfd` crate for other desktops.
+/// Native "save as" dialog. Blocks: call it off the UI thread.
 pub fn save_dialog(name: &str) -> Option<PathBuf> {
-    let tries: [(&str, Vec<String>); 2] = [
+    dialog([
         ("zenity", vec!["--file-selection".into(), "--save".into(), "--confirm-overwrite".into(), format!("--filename={name}")]),
         ("kdialog", vec!["--getsavefilename".into(), name.into()]),
-    ];
+        ("osascript", vec!["-e".into(), format!("POSIX path of (choose file name default name {:?})", name)]),
+        ("powershell", ps(&format!("$d=New-Object System.Windows.Forms.SaveFileDialog;$d.FileName='{}'", name.replace('\'', "''")))),
+    ])
+}
+
+fn ps(setup: &str) -> Vec<String> {
+    let script = format!("Add-Type -AssemblyName System.Windows.Forms;{setup};if($d.ShowDialog() -eq 'OK'){{[Console]::Out.Write($d.FileName)}}");
+    vec!["-NoProfile".into(), "-STA".into(), "-Command".into(), script]
+}
+
+/// First picker tool that exists wins: zenity/kdialog (Linux), osascript (macOS), PowerShell (Windows).
+fn dialog<const N: usize>(tries: [(&str, Vec<String>); N]) -> Option<PathBuf> {
     for (cmd, args) in tries {
-        let Ok(out) = std::process::Command::new(cmd).args(&args).output() else { continue };
+        let mut c = std::process::Command::new(cmd);
+        c.args(&args);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+        let Ok(out) = c.output() else { continue };
         let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         // The tool ran: a cancel is final, don't open a second dialog.
         return (out.status.success() && !path.is_empty()).then(|| path.into());

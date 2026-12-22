@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # Build dist/DbRust.app (macOS bundle) from the release binary.
 # Usage: scripts/build-app.sh [--open]     (--open launches it afterwards)
+#        UNIVERSAL=1 scripts/build-app.sh  arm64 + x86_64 in one binary (needs both rustup targets)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 app=dist/DbRust.app
 ver=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
 
-cargo build --release -p dbrust
-
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/dbrust "$app/Contents/MacOS/dbrust"
+if [[ -n ${UNIVERSAL:-} ]]; then
+  cargo build --release -p dbrust --target aarch64-apple-darwin --target x86_64-apple-darwin
+  lipo -create -output "$app/Contents/MacOS/dbrust" target/{aarch64,x86_64}-apple-darwin/release/dbrust
+else
+  cargo build --release -p dbrust
+  cp target/release/dbrust "$app/Contents/MacOS/dbrust"
+fi
 
 # Icon: packaging/dbrust.png is pre-rendered (1024px, transparent ~10% margin per Apple's grid).
 # ponytail: regenerate after editing the SVG:

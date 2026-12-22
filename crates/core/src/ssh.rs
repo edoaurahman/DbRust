@@ -53,8 +53,8 @@ impl Ssh {
         if !self.key.trim().is_empty() {
             let key = self.key.trim();
             // No shell here to expand "~".
-            let key = match (key.strip_prefix("~/"), std::env::var("HOME")) {
-                (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+            let key = match (key.strip_prefix("~/"), std::env::home_dir()) {
+                (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
                 _ => key.to_string(),
             };
             a.extend(["-i".into(), key]);
@@ -69,12 +69,16 @@ impl Ssh {
 
     pub async fn open(&self, target: &str, port: u16) -> Result<Tunnel> {
         let local_port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-        let mut child = Command::new("ssh")
+        let mut child = Command::new("ssh");
+        child
             .args(self.args(local_port, target, port))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
+        let mut child = child
             .spawn()
             .map_err(|e| Error::Other(format!("SSH: cannot run ssh ({e})")))?;
         // Ready once the local port accepts connections; ssh exiting first means it failed.
@@ -107,9 +111,9 @@ mod tests {
         assert!(a.contains("-L 127.0.0.1:5000:db.internal:5432"), "{a}");
         assert!(a.ends_with("-p 2222 -i /k -l me -- bastion"), "{a}");
         assert!(!Ssh::default().enabled());
-        let home = std::env::var("HOME").unwrap();
+        let home = std::env::home_dir().unwrap().join(".ssh/k");
         let k = Ssh { host: "h".into(), key: "~/.ssh/k".into(), ..Default::default() }.args(1, "h", 2).join(" ");
-        assert!(k.contains(&format!("-i {home}/.ssh/k")), "{k}");
+        assert!(k.contains(&format!("-i {}", home.display())), "{k}");
         let bare = Ssh { host: "alias".into(), ..Default::default() }.args(1, "h", 2).join(" ");
         assert!(bare.ends_with("-L 127.0.0.1:1:h:2 -- alias"), "{bare}");
     }

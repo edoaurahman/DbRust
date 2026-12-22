@@ -483,24 +483,13 @@ pub fn import_dbeaver_dialog(
 }
 const PICKED: &str = "dbrust_sqlite_picked";
 
-/// Native "open file" dialog via zenity/kdialog on a thread, so the UI keeps drawing.
-// ponytail: Linux only (zenity/kdialog); add the `rfd` crate if other desktops need a picker.
+/// Native "open file" dialog on a thread, so the UI keeps drawing.
 fn pick_file(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let filter = "SQLite databases | *.db *.sqlite *.sqlite3 *.db3";
-        let tries: [(&str, Vec<&str>); 2] = [
-            ("zenity", vec!["--file-selection", "--title=Open SQLite database", "--file-filter", filter, "--file-filter=All files | *"]),
-            ("kdialog", vec!["--getopenfilename", ".", "*.db *.sqlite *.sqlite3 *.db3|SQLite databases"]),
-        ];
-        for (cmd, args) in tries {
-            let Ok(out) = std::process::Command::new(cmd).args(args).output() else { continue };
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if out.status.success() && !path.is_empty() {
-                ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PICKED), path));
-                ctx.request_repaint();
-            }
-            return; // the tool ran (picked or cancelled): don't open a second dialog
+        if let Some(path) = crate::export::open_dialog("Open SQLite database", "SQLite databases | *.db *.sqlite *.sqlite3 *.db3") {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PICKED), path.to_string_lossy().into_owned()));
+            ctx.request_repaint();
         }
     });
 }
