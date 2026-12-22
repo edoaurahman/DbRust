@@ -339,6 +339,7 @@ impl Tab {
                             .map(|n| columns.and_then(|cs| cs.iter().find(|c| c.name == *n)).map_or(String::new(), |c| c.data_type.clone()))
                             .collect()
                     });
+                    self.out.sel.table.clone_from(table);
                     let ctx = DataCtx { driver, page_sql, count_sql, types };
                     data_ui(ui, id, offset, &mut self.out, ed, ctx)
                 } else if let Some(cols) = columns {

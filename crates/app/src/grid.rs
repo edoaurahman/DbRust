@@ -122,11 +122,13 @@ pub struct Sel {
     scroll_to_end: bool,
     /// Number shown for the first row (page offset).
     pub first_row: u64,
+    /// Table name for "Copy as SQL INSERT" (empty: "table").
+    pub table: String,
 }
 
 impl Sel {
     pub fn clear(&mut self) {
-        *self = Self { first_row: self.first_row, ..Self::default() };
+        *self = Self { first_row: self.first_row, table: std::mem::take(&mut self.table), ..Self::default() };
     }
 
     pub fn rows(&self) -> BTreeSet<usize> {
@@ -460,7 +462,7 @@ pub fn show(
                                 if ui.button(f.name()).clicked() {
                                     let (cols, rows) = selection(sel, &visible, &value);
                                     let names: Vec<String> = cols.iter().map(|&c| r.columns[c].clone()).collect();
-                                    ui.ctx().copy_text(export::render(f, &names, &rows, "table"));
+                                    ui.ctx().copy_text(export::render(f, &names, &rows, if sel.table.is_empty() { "table" } else { &sel.table }));
                                     ui.close();
                                 }
                             }
