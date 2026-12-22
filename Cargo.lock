@@ -1062,6 +1062,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "keyring",
+ "native-tls",
  "serde",
  "serde_json",
  "tokio",

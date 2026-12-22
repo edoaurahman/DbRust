@@ -18,4 +18,5 @@ aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", features = ["block-padding", "zeroize", "alloc"] }
 block-padding = "0.4"
 cipher = "0.5"
+native-tls = "0.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

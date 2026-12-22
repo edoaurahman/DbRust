@@ -9,6 +9,7 @@ mod grid;
 mod navigator;
 mod pending;
 mod tabs;
+mod update;
 mod worker;
 
 use std::collections::{BTreeMap, HashSet};
@@ -100,6 +101,8 @@ struct App {
     ctx: egui::Context,
 }
 
+const UPDATE: &str = "dbrust_update";
+
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let get = |k: &str| cc.storage.and_then(|s| s.get_string(k));
@@ -139,6 +142,15 @@ impl App {
         };
         app.appearance = cc.storage.and_then(|s| eframe::get_value(s, appearance::KEY)).unwrap_or_default();
         app.appearance.apply(&cc.egui_ctx);
+        if app.appearance.check_updates {
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                if let Some(tag) = update::latest() {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(UPDATE), tag));
+                    ctx.request_repaint();
+                }
+            });
+        }
         let mut reconnect = Vec::new();
         for (p, connected) in ws.conns {
             let id = app.add_conn(p);
@@ -470,6 +482,9 @@ impl App {
                 let items = connection::dbeaver_connections();
                 let selected = vec![false; items.len()];
                 self.import_dbeaver = Some((items, selected));
+            }
+            if let Some(tag) = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::unique(UPDATE))) {
+                ui.hyperlink_to(format!("⬆ {tag} available"), update::url(&tag));
             }
             if ui.button("⚙ Appearance").clicked() {
                 self.settings_open = !self.settings_open;

@@ -21,11 +21,13 @@ const ACCENTS: [(&str, [u8; 3]); 8] = [
 pub struct Appearance {
     pub theme: ThemePreference,
     pub accent: [u8; 3],
+    /// Look for a newer GitHub release at startup.
+    pub check_updates: bool,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { theme: ThemePreference::System, accent: ACCENTS[0].1 }
+        Self { theme: ThemePreference::System, accent: ACCENTS[0].1, check_updates: true }
     }
 }
 
@@ -78,6 +80,10 @@ impl Appearance {
                     self.accent = custom;
                 }
             });
+            ui.end_row();
+
+            ui.label("Updates");
+            ui.checkbox(&mut self.check_updates, "Check GitHub for a new release at startup");
             ui.end_row();
         });
         *self != before
