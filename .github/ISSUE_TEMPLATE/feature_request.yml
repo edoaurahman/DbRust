@@ -1,0 +1,11 @@
+name: Feature request
+description: Suggest something DbRust should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like to do?
+      description: Describe the task, not only the solution. If another client (DBeaver, DataGrip…) does it well, say how.
+    validations:
+      required: true

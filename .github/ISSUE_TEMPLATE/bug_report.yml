@@ -1,0 +1,29 @@
+name: Bug report
+description: Something doesn't work
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: DbRust version and OS
+      placeholder: 0.1.8 on Arch Linux / macOS 15 / Windows 11
+    validations:
+      required: true
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Database
+      options: [PostgreSQL, SQL Server, ClickHouse, Redis, MongoDB, SQLite, Not database-specific]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Steps to reproduce help a lot. Don't paste passwords or connection strings with credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error message
+      description: The error dialog has a Copy button.
+      render: text
