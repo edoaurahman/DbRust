@@ -486,6 +486,25 @@ impl Session {
         }
     }
 
+    /// Asks the server to stop the running query (Postgres, SQLite). Other drivers have no
+    /// cancel request here; the caller stops waiting for the reply instead.
+    // ponytail: SQL Server ATTENTION / ClickHouse KILL QUERY / Mongo killOp not wired.
+    pub async fn cancel(&self) -> Result<bool> {
+        match self {
+            Self::Pg(c) => {
+                // The token keeps the session's ssl mode; a TLS connector serves both cases.
+                let tls = Tls::Require.connector()?.expect("Require has a connector");
+                c.cancel_token().cancel_query(postgres_native_tls::MakeTlsConnector::new(tls)).await?;
+                Ok(true)
+            }
+            Self::Sqlite(c) => {
+                c.cancel();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Runs arbitrary text (SQL, or Redis commands one per line); values come back as text.
     /// With multiple statements, the last result set wins.
     pub async fn run(&self, sql: &str) -> Result<QueryResult> {
@@ -975,4 +994,79 @@ async fn ssh_live() {
     let t = std::time::Instant::now();
     let err = open(&bad).await.err().expect("bad key must fail").to_string();
     assert!(err.contains("SSH tunnel failed") && t.elapsed().as_secs() < 15, "{err}");
+}
+
+/// Byte ranges of the statements in a SQL script, split on `;` and on blank lines
+/// (DBeaver's "blank line is a delimiter"), ignoring those inside quotes, comments and
+/// Postgres $tag$ bodies. Empty / comment-only pieces are dropped.
+pub fn split_sql(s: &str) -> Vec<std::ops::Range<usize>> {
+    let b = s.as_bytes();
+    let (mut out, mut start, mut i) = (Vec::new(), 0, 0);
+    let push = |from: usize, to: usize, out: &mut Vec<std::ops::Range<usize>>| {
+        let piece = &s[from..to];
+        let code = piece.lines().map(|l| l.split("--").next().unwrap_or("")).collect::<String>();
+        if !code.trim().is_empty() {
+            let lead = piece.len() - piece.trim_start().len();
+            out.push(from + lead..from + piece.trim_end().len());
+        }
+    };
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`' | b'[') => {
+                let close = if q == b'[' { b']' } else { q };
+                i += 1;
+                while i < b.len() && b[i] != close {
+                    i += 1;
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = s[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 1);
+            }
+            b'$' => {
+                // $tag$ … $tag$ (tag may be empty); a lone $1 parameter is not one.
+                let tag_end = s[i + 1..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map(|e| i + 1 + e);
+                if let Some(e) = tag_end.filter(|&e| b[e] == b'$' && !b[i + 1].is_ascii_digit()) {
+                    let tag = &s[i..=e];
+                    i = s[e + 1..].find(tag).map_or(b.len(), |f| e + 1 + f + tag.len() - 1);
+                }
+            }
+            b';' => {
+                push(start, i, &mut out);
+                start = i + 1;
+            }
+            b'\n' if s[i + 1..].starts_with('\n') || s[i + 1..].starts_with("\r\n") => {
+                push(start, i, &mut out);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    push(start, s.len().max(start), &mut out);
+    out
+}
+
+/// The statement at byte `cursor` (or the nearest one before it).
+pub fn statement_at(s: &str, cursor: usize) -> Option<&str> {
+    let all = split_sql(s);
+    all.iter().find(|r| cursor <= r.end + 1 && cursor >= r.start).or_else(|| all.iter().rev().find(|r| r.end <= cursor)).or(all.first()).map(|r| &s[r.clone()])
+}
+
+#[cfg(test)]
+#[test]
+fn splits_scripts() {
+    let s = "select 1; select ';' as x;\n\n-- note\nselect 2\n\nDO $$ BEGIN PERFORM 1; END $$;\nselect [a;b] /* ; */ from t";
+    let parts: Vec<&str> = split_sql(s).into_iter().map(|r| &s[r]).collect();
+    assert_eq!(parts, ["select 1", "select ';' as x", "-- note\nselect 2", "DO $$ BEGIN PERFORM 1; END $$", "select [a;b] /* ; */ from t"]);
+    assert_eq!(split_sql("-- only\n;  ;"), vec![]);
+    assert_eq!(statement_at(s, 3), Some("select 1"));
+    assert_eq!(statement_at(s, s.find("PERFORM").unwrap()), Some("DO $$ BEGIN PERFORM 1; END $$"));
+    assert_eq!(statement_at(s, 8), Some("select 1"), "caret right after the ;");
+    assert_eq!(statement_at("select $1", 0), Some("select $1"));
 }

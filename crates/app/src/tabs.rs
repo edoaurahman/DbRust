@@ -75,6 +75,13 @@ pub struct Output {
     /// Page size the shown rows were fetched with.
     pub fetched_size: u64,
     preview: Option<Vec<String>>,
+    /// "Execute script": one result per statement, and the one shown.
+    pub results: Vec<(String, QueryResult)>,
+    pub shown: usize,
+    /// Run in flight was cancelled: drop its reply.
+    // ponytail: drivers without a server cancel (ClickHouse, Mongo) may answer after a newer run;
+    // add a run sequence number to replies if that mix-up shows up.
+    pub cancelled: bool,
     /// Changes in the save in flight.
     saving: usize,
     status: String,
@@ -83,6 +90,10 @@ pub struct Output {
 
 impl Output {
     pub fn finish(&mut self, r: RunResult) {
+        if std::mem::take(&mut self.cancelled) {
+            return;
+        }
+        self.results.clear();
         self.busy = false;
         self.error = r.is_err();
         match r {
@@ -109,6 +120,33 @@ impl Output {
                 self.status = e;
             }
         }
+    }
+
+    /// Script reply: every result becomes a result tab; an error stops it and is shown.
+    pub fn script(&mut self, done: Vec<(String, RunResult)>) {
+        if std::mem::take(&mut self.cancelled) {
+            return;
+        }
+        let n = done.len();
+        let mut results = Vec::new();
+        let mut failed: Option<String> = None;
+        for (i, (sql, r)) in done.into_iter().enumerate() {
+            match r {
+                Ok((q, _)) => results.push((sql, q)),
+                Err(e) => failed = Some(format!("Statement {} failed: {e}", i + 1)),
+            }
+        }
+        let ok = results.len();
+        self.busy = false;
+        self.pending.clear();
+        self.sel.clear();
+        self.shown = ok.saturating_sub(1);
+        self.result = results.last().map(|r| r.1.clone());
+        self.results = results;
+        (self.error, self.status) = match failed {
+            Some(e) => (true, format!("{ok} of {n} statement(s) ran · {e}")),
+            None => (false, format!("✔ {ok} statement(s) ran")),
+        };
     }
 
     pub fn page(&self) -> u64 {
@@ -160,10 +198,15 @@ impl Output {
         }
     }
 
-    fn bar(&self, ui: &mut egui::Ui) {
+    fn bar(&mut self, ui: &mut egui::Ui) {
         if self.busy {
             ui.spinner();
             ui.label("Executing…");
+            if ui.small_button("⏹ Cancel").on_hover_text("Stop the query (Postgres/SQLite cancel it on the server)").clicked() {
+                (self.busy, self.cancelled, self.appending, self.saving) = (false, true, false, 0);
+                (self.error, self.status) = (true, "Cancelled".into());
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("dbrust_cancel"), true));
+            }
         } else if self.error {
             ui.colored_label(ui.visuals().error_fg_color, &self.status);
         } else {
@@ -224,6 +267,32 @@ impl Tab {
     pub fn is_table(&self, conn: ConnId, s: &str, t: &str) -> bool {
         self.conn == conn
             && matches!(&self.kind, Kind::Table { schema, table, .. } if schema == s && table == t)
+    }
+
+    /// SQL editor: the selection, else the statement at the caret (DBeaver's Ctrl+Enter).
+    /// Redis / Mongo editors run the whole text (their own line/command syntax).
+    pub fn query_at_caret(&self, ctx: &egui::Context, driver: Driver) -> Option<String> {
+        let Kind::Sql(sql) = &self.kind else { return self.query(driver) };
+        if matches!(driver, Driver::Redis | Driver::MongoDb) {
+            return self.query(driver);
+        }
+        let caret: Option<(usize, usize)> = ctx.data(|d| d.get_temp(self.editor_id().with("caret")));
+        match caret {
+            Some((a, b)) if a < b && b <= sql.len() && !sql[a..b].trim().is_empty() => Some(sql[a..b].to_string()),
+            Some((a, _)) => dbrust_core::statement_at(sql, a.min(sql.len())).map(str::to_string),
+            None => self.query(driver),
+        }
+    }
+
+    /// SQL editor: every statement of the script, in order.
+    pub fn script(&self) -> Option<Vec<String>> {
+        let Kind::Sql(sql) = &self.kind else { return None };
+        let all: Vec<String> = dbrust_core::split_sql(sql).into_iter().map(|r| sql[r].to_string()).collect();
+        (!all.is_empty()).then_some(all)
+    }
+
+    fn editor_id(&self) -> egui::Id {
+        egui::Id::unique(("tab", self.id)).with("editor")
     }
 
     pub fn query(&self, driver: Driver) -> Option<String> {
@@ -376,6 +445,22 @@ fn sql_ui(
                 ui.separator();
                 out.bar(ui);
             });
+            if out.results.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    for i in 0..out.results.len() {
+                        let (sql, q) = &out.results[i];
+                        let label = match q.affected {
+                            Some(n) if q.columns.is_empty() => format!("{}: {n} affected", i + 1),
+                            _ => format!("{}: {} row(s)", i + 1, q.rows.len()),
+                        };
+                        if ui.selectable_label(out.shown == i, label).on_hover_text(sql.as_str()).clicked() {
+                            out.shown = i;
+                            out.result = Some(q.clone());
+                            out.sel.clear();
+                        }
+                    }
+                });
+            }
             ui.separator();
             // SQL Editor results are arbitrary queries: filtering and sorting are client-side only.
             results(ui, id.with("grid"), out, None, true, &[]);
@@ -440,6 +525,11 @@ fn editor(
         .desired_width(f32::INFINITY)
         .min_size(ui.available_size())
         .show(ui);
+    if let Some(r) = out.cursor_range {
+        // Byte range of the selection (or the caret) for "execute statement / selection".
+        let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+        ctx.data_mut(|d| d.insert_temp(id.with("caret"), (byte_at(sql, a), byte_at(sql, b))));
+    }
     let cursor = out
         .cursor_range
         .filter(|r| r.is_empty())

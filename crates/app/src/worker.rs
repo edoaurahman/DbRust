@@ -31,6 +31,10 @@ pub enum Cmd {
     Export(u64, String, crate::export::Format, std::path::PathBuf, String),
     /// Echo a status note back to a tab (used by off-thread work like file writes).
     Note(u64, Result<String, String>),
+    /// Tab id + statements, run one after another; stops at the first error.
+    Script(u64, Vec<String>),
+    /// Ask the server to stop the running query.
+    Cancel,
 }
 
 pub enum Reply {
@@ -46,6 +50,8 @@ pub enum Reply {
     Counted(u64, String, Result<u64, String>),
     /// Status line text for the tab.
     Note(u64, Result<String, String>),
+    /// Per statement: its text and outcome (the failed one last).
+    Script(u64, Vec<(String, RunResult)>),
     Test(Result<String, String>),
     Error(String),
 }
@@ -124,6 +130,15 @@ async fn serve(
                 });
             }
             Cmd::Note(id, note) => reply(Reply::Note(id, note)),
+            Cmd::Cancel => {
+                if let Some(s) = session {
+                    tokio::spawn(async move {
+                        if let Err(e) = s.cancel().await {
+                            reply(Reply::Error(format!("Cancel: {e}")));
+                        }
+                    });
+                }
+            }
             Cmd::Disconnect => {
                 sessions.lock().unwrap().remove(&conn);
             }
@@ -135,6 +150,7 @@ async fn serve(
                         Cmd::Save(id, ..) => Reply::Saved(id, Err("Not connected".into())),
                         Cmd::Count(id, sql) => Reply::Counted(id, sql, Err("Not connected".into())),
                         Cmd::Export(id, ..) => Reply::Note(id, Err("Not connected".into())),
+                        Cmd::Script(id, _) => Reply::Result(id, Err("Not connected".into())),
                         _ => Reply::Error("Not connected".into()),
                     });
                     continue;
@@ -198,6 +214,19 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
             };
             Reply::Note(id, r)
         }
+        Cmd::Script(id, stmts) => {
+            let mut done = Vec::new();
+            for sql in stmts {
+                let start = Instant::now();
+                let r = s.run(&sql).await.map(|r| (r, start.elapsed())).map_err(|e| e.to_string());
+                let failed = r.is_err();
+                done.push((sql, r));
+                if failed {
+                    break;
+                }
+            }
+            Reply::Script(id, done)
+        }
         Cmd::Er(id, schema) => Reply::Er(id, s.er(&schema).await.map_err(|e| e.to_string())),
         Cmd::Schemas => Reply::Schemas(s.schemas().await?),
         Cmd::Databases => Reply::Databases(s.databases().await?),
@@ -209,6 +238,6 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
             let c = s.columns(&schema, &table).await?;
             Reply::Columns(schema, table, c)
         }
-        Cmd::Connect(_) | Cmd::Test(_) | Cmd::Disconnect | Cmd::Note(..) => unreachable!("handled in serve"),
+        Cmd::Connect(_) | Cmd::Test(_) | Cmd::Disconnect | Cmd::Note(..) | Cmd::Cancel => unreachable!("handled in serve"),
     })
 }

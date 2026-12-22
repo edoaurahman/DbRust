@@ -97,6 +97,7 @@ struct App {
     /// Tab id waiting for "discard unsaved changes?" before closing.
     closing: Option<u64>,
     status: String,
+    ctx: egui::Context,
 }
 
 impl App {
@@ -134,6 +135,7 @@ impl App {
             next_id: 1,
             closing: None,
             status: String::new(),
+            ctx: cc.egui_ctx.clone(),
         };
         app.appearance = cc.storage.and_then(|s| eframe::get_value(s, appearance::KEY)).unwrap_or_default();
         app.appearance.apply(&cc.egui_ctx);
@@ -289,7 +291,13 @@ impl App {
         self.execute();
     }
 
+    /// Runs the active tab: table page, or the SQL statement at the caret / selection.
     fn execute(&mut self) {
+        self.run(false);
+    }
+
+    /// `script`: every statement of the SQL editor, one result tab each (Alt+X).
+    fn run(&mut self, script: bool) {
         let tab = &self.tabs[self.active];
         let Some(driver) = self.conn(tab.conn).filter(|c| c.connected).map(|c| c.profile.driver) else {
             return;
@@ -298,7 +306,18 @@ impl App {
         if tab.out.busy {
             return;
         }
-        if let Some(sql) = tab.query(driver) {
+        if script && matches!(tab.kind, Kind::Sql(_)) && !matches!(driver, dbrust_core::Driver::Redis | dbrust_core::Driver::MongoDb) {
+            if let Some(stmts) = tab.script() {
+                tab.out.busy = true;
+                self.worker.send(tab.conn, Cmd::Script(tab.id, stmts));
+            }
+            return;
+        }
+        let sql = match tab.kind {
+            Kind::Sql(_) => tab.query_at_caret(&self.ctx, driver),
+            _ => tab.query(driver),
+        };
+        if let Some(sql) = sql {
             tab.out.fetched_size = tab.out.page();
             tab.out.busy = true;
             self.worker.send(tab.conn, Cmd::Run(tab.id, sql));
@@ -352,6 +371,12 @@ impl App {
                 }
                 continue;
             }
+            if let Reply::Script(tab, done) = reply {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.out.script(done);
+                }
+                continue;
+            }
             let Some(c) = self.conns.iter_mut().find(|c| c.id == id) else {
                 continue;
             };
@@ -382,20 +407,37 @@ impl App {
                         }
                     }
                 }
-                Reply::Result(..) | Reply::Saved(..) | Reply::Counted(..) | Reply::Note(..) | Reply::Er(..) | Reply::Test(_) => unreachable!("handled above"),
+                Reply::Result(..) | Reply::Script(..) | Reply::Saved(..) | Reply::Counted(..) | Reply::Note(..) | Reply::Er(..) | Reply::Test(_) => {
+                    unreachable!("handled above")
+                }
             }
         }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let (run, new) = ctx.input_mut(|i| {
+        let (run, script, new) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
+                {
+                    let hit = i.consume_key(egui::Modifiers::ALT, egui::Key::X);
+                    // The key also arrives as typed text: keep it out of the editor.
+                    if hit {
+                        i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t.eq_ignore_ascii_case("x")));
+                    }
+                    hit
+                },
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::CloseBracket),
             )
         });
         if run {
             self.execute();
+        }
+        if script {
+            self.run(true);
+        }
+        // Cancel button in a result bar.
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("dbrust_cancel"))).is_some() {
+            self.worker.send(self.tabs[self.active].conn, Cmd::Cancel);
         }
         if new {
             self.new_script();
@@ -445,10 +487,18 @@ impl App {
             let can_run = self.conn(tab.conn).is_some_and(|c| c.connected) && !tab.out.busy;
             if ui
                 .add_enabled(can_run, egui::Button::new("▶ Execute"))
-                .on_hover_text("Ctrl+Enter")
+                .on_hover_text("Run the statement at the caret, or the selection (Ctrl+Enter)")
                 .clicked()
             {
                 self.execute();
+            }
+            let script = can_run && matches!(self.tabs[self.active].kind, Kind::Sql(_));
+            if ui
+                .add_enabled(script, egui::Button::new("⏩ Script"))
+                .on_hover_text("Run every statement, one result tab each (Alt+X)")
+                .clicked()
+            {
+                self.run(true);
             }
         });
     }

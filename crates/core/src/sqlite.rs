@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags, fallible_iterator::FallibleIterator, types
 use crate::{Column, Config, Error, QueryResult, Relation, Result};
 
 /// rusqlite is synchronous: every call runs on a blocking thread, one at a time.
-pub struct Conn(Arc<Mutex<Connection>>);
+pub struct Conn(Arc<Mutex<Connection>>, rusqlite::InterruptHandle);
 
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
@@ -30,7 +30,8 @@ pub async fn connect(c: &Config) -> Result<Conn> {
         Ok(conn)
     })
     .await?;
-    Ok(Conn(Arc::new(Mutex::new(conn))))
+    let stop = conn.get_interrupt_handle();
+    Ok(Conn(Arc::new(Mutex::new(conn)), stop))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -40,6 +41,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 }
 
 impl Conn {
+    /// Stops the running statement (it fails with "interrupted").
+    pub fn cancel(&self) {
+        self.1.interrupt();
+    }
+
     async fn with<T: Send + 'static>(&self, f: impl FnOnce(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
         let conn = self.0.clone();
         blocking(move || {
