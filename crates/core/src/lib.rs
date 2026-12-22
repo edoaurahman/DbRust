@@ -779,19 +779,26 @@ mod tests {
         assert!(t[1].columns[0].pk);
     }
 
-    /// Requires a running server: DBRUST_TEST_PG_USER=postgres [DBRUST_TEST_PG_PASSWORD=..] [DBRUST_TEST_PG_TLS=1] cargo test
+    /// Requires a running server: DBRUST_TEST_PG_USER=postgres [DBRUST_TEST_PG_PASSWORD=..] [DBRUST_TEST_PG_PORT=..]
+    /// [DBRUST_TEST_PG_TLS=1] [DBRUST_TEST_PG_DRIVER=sqlserver] cargo test roundtrip
     #[tokio::test]
     async fn roundtrip_against_server() {
         let Ok(user) = std::env::var("DBRUST_TEST_PG_USER") else {
             return;
         };
+        // DBRUST_TEST_PG_DRIVER=sqlserver runs the same checks on SQL Server (schema dbo, db master).
+        let driver = std::env::var("DBRUST_TEST_PG_DRIVER").map_or(Driver::Postgres, |d| {
+            *Driver::ALL.iter().find(|x| x.scheme() == d).expect("driver scheme")
+        });
+        let ms = driver == Driver::SqlServer;
+        let schema = if ms { "dbo" } else { "public" };
         let cfg = Config {
-            driver: Driver::Postgres,
+            driver,
             host: "localhost".into(),
-            port: std::env::var("DBRUST_TEST_PG_PORT").map_or(5432, |p| p.parse().unwrap()),
+            port: std::env::var("DBRUST_TEST_PG_PORT").map_or(driver.default_port(), |p| p.parse().unwrap()),
             user,
             password: std::env::var("DBRUST_TEST_PG_PASSWORD").unwrap_or_default(),
-            dbname: "postgres".into(),
+            dbname: driver.default_db().into(),
             tls: std::env::var("DBRUST_TEST_PG_TLS").map_or(Tls::Off, |_| Tls::Require),
         };
         if cfg.tls != Tls::Off {
@@ -799,22 +806,25 @@ mod tests {
             assert!(connect(&Config { tls: Tls::Verify, ..cfg.clone() }).await.is_err());
         }
         let s = connect(&cfg).await.unwrap();
-        let r = s.run("SELECT 1 AS a, NULL::text AS b").await.unwrap();
+        let r = s.run(if ms { "SELECT 1 AS a, CAST(NULL AS nvarchar) AS b" } else { "SELECT 1 AS a, NULL::text AS b" }).await.unwrap();
         assert_eq!(r.columns, ["a", "b"]);
         assert_eq!(r.rows, vec![vec![Some("1".into()), None]]);
-        assert!(s.schemas().await.unwrap().contains(&"public".to_string()));
+        assert!(s.schemas().await.unwrap().contains(&schema.to_string()));
         assert!(!s.databases().await.unwrap().is_empty());
-        for t in s.tables("public").await.unwrap() {
-            assert!(!s.columns("public", &t.name).await.unwrap().is_empty());
+        for t in s.tables(schema).await.unwrap() {
+            assert!(!s.columns(schema, &t.name).await.unwrap().is_empty());
         }
         let err = s.run("SELECT * FROM no_such_table_xyz").await.unwrap_err();
         assert!(err.to_string().contains("no_such_table_xyz"), "{err}");
 
         // Grid save: all-or-nothing, and a change matching no row aborts the whole batch.
-        s.run("DROP TABLE IF EXISTS dbrust_t; CREATE TABLE dbrust_t (id int PRIMARY KEY, name text); INSERT INTO dbrust_t VALUES (1, 'a'), (2, 'b')").await.unwrap();
+        let text = if ms { "nvarchar(50)" } else { "text" };
+        s.run(&format!("DROP TABLE IF EXISTS dbrust_t; CREATE TABLE dbrust_t (id int PRIMARY KEY, name {text}); INSERT INTO dbrust_t VALUES (1, 'a'), (2, 'b')")).await.unwrap();
+        let c = s.columns(schema, "dbrust_t").await.unwrap();
+        assert!(c[0].pk && !c[1].pk, "pk detection");
         let cols = ["id".to_string(), "name".to_string()];
         let row1 = [Some("1".to_string()), Some("a".to_string())];
-        let sql = |keys: &[usize], c: &Change| change_sql(Driver::Postgres, "public", "dbrust_t", &cols, keys, c).unwrap();
+        let sql = |keys: &[usize], c: &Change| change_sql(driver, schema, "dbrust_t", &cols, keys, c).unwrap();
         let upd = sql(&[0], &Change::Update(&row1, vec![(1, Some("it's"))]));
         let gone = sql(&[0], &Change::Delete(&[Some("9".into()), None]));
         let err = s.save(&[upd.clone(), gone]).await.unwrap_err();
@@ -825,8 +835,14 @@ mod tests {
         let del = sql(&[], &Change::Delete(&[Some("2".into()), Some("b".into())]));
         s.save(&[upd, ins, del]).await.unwrap();
         assert_eq!(s.run(names).await.unwrap().rows, vec![vec![Some("it's".into())], vec![None]]);
+        // Paging + count as the Data tab builds them.
+        let none = BTreeMap::new();
+        let page = Page { filters: &none, sort: Some(("id", true)), limit: Some(1), offset: 1, ..Default::default() };
+        assert_eq!(s.run(&page_query(driver, schema, "dbrust_t", &page)).await.unwrap().rows, vec![vec![Some("1".into()), Some("it's".into())]]);
+        assert_eq!(s.run(&count_query(driver, schema, "dbrust_t", &page).unwrap()).await.unwrap().rows[0][0].as_deref(), Some("2"));
         s.run("DROP TABLE dbrust_t").await.unwrap();
     }
+
 }
 
 /// TLS against a live server with a self-signed certificate:
@@ -855,4 +871,26 @@ async fn tls_live() {
     connect(&cfg).await.unwrap().run(q).await.unwrap();
     assert!(connect(&Config { tls: Tls::Off, ..cfg.clone() }).await.is_err(), "plain connect must fail on a TLS-only port");
     assert!(connect(&Config { tls: Tls::Verify, ..cfg }).await.is_err(), "self-signed cert must be refused");
+}
+
+/// MongoDB against a live server: DBRUST_TEST_MONGO=localhost:27017 cargo test mongo_live
+#[cfg(test)]
+#[tokio::test]
+async fn mongo_live() {
+    let Ok(addr) = std::env::var("DBRUST_TEST_MONGO") else { return };
+    let (host, port) = addr.split_once(':').expect("host:port");
+    let cfg = Config { driver: Driver::MongoDb, host: host.into(), port: port.parse().unwrap(), dbname: "dbrust_test".into(), ..Default::default() };
+    let s = connect(&cfg).await.unwrap();
+    s.run(r#"db.t.drop()"#).await.ok();
+    s.run(r#"db.t.insertMany([{"_id": 1, "name": "a", "n": 5}, {"_id": 2, "name": "b", "n": 7, "x": {"y": 1}}])"#).await.unwrap();
+    assert!(s.schemas().await.unwrap().contains(&"dbrust_test".to_string()));
+    let cols: Vec<_> = s.columns("dbrust_test", "t").await.unwrap().into_iter().map(|c| (c.name, c.pk)).collect();
+    assert!(cols.contains(&("_id".into(), true)) && cols.iter().any(|c| c.0 == "x"), "{cols:?}");
+    let f = BTreeMap::from([("name".to_string(), "=b".to_string())]);
+    let p = Page { filters: &f, where_sql: r#"{"n": {"$gt": 1}}"#, sort: Some(("n", true)), limit: Some(10), ..Default::default() };
+    let r = s.run(&page_query(Driver::MongoDb, "dbrust_test", "t", &p)).await.unwrap();
+    assert_eq!(r.rows.len(), 1, "{r:?}");
+    let n = s.run(&count_query(Driver::MongoDb, "dbrust_test", "t", &p).unwrap()).await.unwrap();
+    assert_eq!(n.rows[0][0].as_deref(), Some("1"));
+    s.run(r#"{"dropDatabase": 1}"#).await.unwrap();
 }

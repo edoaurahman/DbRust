@@ -202,9 +202,13 @@ impl App {
         let Some(c) = self.conns.iter_mut().find(|c| c.id == id) else {
             return;
         };
-        if let Err(e) = c.profile.store_password(&c.password) {
-            self.status = format!("Keyring: {e}");
-        }
+        // Keyring calls can block for long without a Secret Service: keep them off the UI thread.
+        let (profile, password) = (c.profile.clone(), c.password.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = profile.store_password(&password) {
+                eprintln!("keyring: {e}");
+            }
+        });
         c.reset_tree();
         c.connected = false;
         c.connecting = true;
@@ -739,7 +743,7 @@ impl App {
                         // Rename/move: drop the keyring entry stored under the old key.
                         if c.profile.key() != e.profile.key() {
                             let old = Profile { save_password: false, ..c.profile.clone() };
-                            let _ = old.store_password("");
+                            std::thread::spawn(move || old.store_password(""));
                         }
                         c.profile = e.profile;
                         c.password = e.password;

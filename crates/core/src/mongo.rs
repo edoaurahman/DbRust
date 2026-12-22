@@ -171,7 +171,11 @@ impl Conn {
                 let r = if call.method == "deleteOne" { coll.delete_one(f).await? } else { coll.delete_many(f).await? };
                 return Ok(affected(r.deleted_count, None));
             }
-            m => return Err(Error::Other(format!("unsupported method: {m} (find, findOne, aggregate, countDocuments, distinct, insertOne/Many, updateOne/Many, deleteOne/Many)"))),
+            "drop" => {
+                coll.drop().await?;
+                return Ok(affected(0, None));
+            }
+            m => return Err(Error::Other(format!("unsupported method: {m} (find, findOne, aggregate, countDocuments, distinct, insertOne/Many, updateOne/Many, deleteOne/Many, drop)"))),
         };
         Ok(table(docs))
     }
