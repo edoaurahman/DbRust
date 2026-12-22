@@ -231,6 +231,8 @@ pub enum Action {
     FetchMore,
     Export(Format),
     Columns(String, String),
+    /// Load the DDL tab.
+    Ddl(String, String),
     /// Metadata the autocomplete wants loaded.
     Need(Vec<Need>),
 }
@@ -242,6 +244,9 @@ pub struct Tab {
     pub kind: Kind,
     pub out: Output,
     pub er: crate::er::Er,
+    /// DDL tab text; `Some(Err)` on failure, `None` until loaded.
+    pub ddl: Option<Result<String, String>>,
+    pub ddl_loading: bool,
 }
 
 impl Tab {
@@ -252,6 +257,8 @@ impl Tab {
             kind,
             out: Output::default(),
             er: Default::default(),
+            ddl: None,
+            ddl_loading: false,
         }
     }
 
@@ -377,25 +384,60 @@ impl Tab {
                 offset,
             } => {
                 let er_id = id.with("er_view");
+                let ddl_id = id.with("ddl_view");
                 let mut show_er: bool = ui.ctx().data(|d| d.get_temp(er_id)).unwrap_or(false);
+                let mut show_ddl: bool = ui.ctx().data(|d| d.get_temp(ddl_id)).unwrap_or(false);
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(!show_er && !*data, "📋 Properties").clicked() {
-                        (show_er, *data) = (false, false);
+                    if ui.selectable_label(!show_er && !show_ddl && !*data, "📋 Properties").clicked() {
+                        (show_er, show_ddl, *data) = (false, false, false);
                     }
-                    if ui.selectable_label(!show_er && *data, "▦ Data").clicked() {
-                        (show_er, *data) = (false, true);
+                    if ui.selectable_label(!show_er && !show_ddl && *data, "▦ Data").clicked() {
+                        (show_er, show_ddl, *data) = (false, false, true);
+                    }
+                    if ui.selectable_label(show_ddl, "🖹 DDL").on_hover_text("CREATE statement").clicked() {
+                        (show_er, show_ddl) = (false, true);
                     }
                     if ui
                         .selectable_label(show_er, "🔀 ER Diagram")
                         .on_hover_text("This table and the tables it is linked to")
                         .clicked()
                     {
-                        show_er = true;
+                        (show_er, show_ddl) = (true, false);
                     }
                 });
-                ui.ctx().data_mut(|d| d.insert_temp(er_id, show_er));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(er_id, show_er);
+                    d.insert_temp(ddl_id, show_ddl);
+                });
                 ui.separator();
-                if show_er {
+                if show_ddl {
+                    let reload = ui.horizontal(|ui| {
+                        let r = ui.button("⟳ Reload").clicked();
+                        if let Some(Ok(t)) = &self.ddl
+                            && ui.button("📋 Copy").clicked()
+                        {
+                            ui.ctx().copy_text(t.clone());
+                        }
+                        r
+                    }).inner;
+                    match &self.ddl {
+                        None => {
+                            ui.spinner();
+                        }
+                        Some(Ok(t)) => {
+                            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(t).monospace()).selectable(true));
+                            });
+                        }
+                        Some(Err(e)) => {
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                        }
+                    }
+                    ((self.ddl.is_none() && !self.ddl_loading) || reload).then(|| {
+                        (self.ddl, self.ddl_loading) = (None, true);
+                        Action::Ddl(schema.clone(), table.clone())
+                    })
+                } else if show_er {
                     self.er.focus = Some(table.clone());
                     let first = self.er.tables.is_none() && self.er.error.is_none() && !self.er.loading;
                     (self.er.ui(ui) || first).then(|| Action::LoadEr(schema.clone()))

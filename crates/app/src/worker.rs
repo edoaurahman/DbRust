@@ -35,6 +35,8 @@ pub enum Cmd {
     Script(u64, Vec<String>),
     /// Ask the server to stop the running query.
     Cancel,
+    /// Tab id, schema, table: CREATE statement for the DDL tab.
+    Ddl(u64, String, String),
 }
 
 pub enum Reply {
@@ -50,6 +52,7 @@ pub enum Reply {
     Counted(u64, String, Result<u64, String>),
     /// Status line text for the tab.
     Note(u64, Result<String, String>),
+    Ddl(u64, Result<String, String>),
     /// Per statement: its text and outcome (the failed one last).
     Script(u64, Vec<(String, RunResult)>),
     Test(Result<String, String>),
@@ -151,6 +154,7 @@ async fn serve(
                         Cmd::Count(id, sql) => Reply::Counted(id, sql, Err("Not connected".into())),
                         Cmd::Export(id, ..) => Reply::Note(id, Err("Not connected".into())),
                         Cmd::Script(id, _) => Reply::Result(id, Err("Not connected".into())),
+                        Cmd::Ddl(id, ..) => Reply::Ddl(id, Err("Not connected".into())),
                         _ => Reply::Error("Not connected".into()),
                     });
                     continue;
@@ -227,6 +231,7 @@ async fn handle(s: &Session, cmd: Cmd) -> dbrust_core::Result<Reply> {
             }
             Reply::Script(id, done)
         }
+        Cmd::Ddl(id, schema, table) => Reply::Ddl(id, s.ddl(&schema, &table).await.map_err(|e| e.to_string())),
         Cmd::Er(id, schema) => Reply::Er(id, s.er(&schema).await.map_err(|e| e.to_string())),
         Cmd::Schemas => Reply::Schemas(s.schemas().await?),
         Cmd::Databases => Reply::Databases(s.databases().await?),

@@ -108,6 +108,35 @@ impl Conn {
         Ok(seen)
     }
 
+    /// Indexes and the validator, as mongosh commands that recreate them.
+    pub async fn ddl(&self, db: &str, coll: &str) -> Result<String> {
+        let d = self.client.database(db);
+        let info = d
+            .run_command(doc! { "listCollections": 1, "filter": { "name": coll } })
+            .await?
+            .get_document("cursor")
+            .ok()
+            .and_then(|c| c.get_array("firstBatch").ok())
+            .and_then(|b| b.first().and_then(Bson::as_document).cloned());
+        let opts = info.and_then(|i| i.get_document("options").ok().cloned()).unwrap_or_default();
+        let t = target(db, coll);
+        let json = |d: Document| Bson::Document(d).into_relaxed_extjson().to_string();
+        let mut out = vec![format!("db.getSiblingDB({}).createCollection({}, {});", Value::String(db.into()), Value::String(coll.into()), json(opts))];
+        let idx: Vec<Document> = d.collection::<Document>(coll).list_indexes().await?.map_ok(|m| {
+            let mut o = m.options.map(|o| mongodb::bson::to_document(&o).unwrap_or_default()).unwrap_or_default();
+            o.remove("v");
+            doc! { "key": m.keys, "options": o }
+        }).try_collect().await?;
+        for i in idx {
+            let key = i.get_document("key").cloned().unwrap_or_default();
+            if key == doc! { "_id": 1 } {
+                continue;
+            }
+            out.push(format!("{t}.createIndex({}, {});", json(key), json(i.get_document("options").cloned().unwrap_or_default())));
+        }
+        Ok(out.join("\n"))
+    }
+
     /// Grid save: each statement (from `change`) must hit exactly one document.
     // ponytail: not atomic (multi-document transactions need a replica set); stops at the first miss.
     pub async fn save(&self, stmts: &[String], miss: impl Fn(usize) -> String) -> Result<()> {
@@ -195,7 +224,20 @@ impl Conn {
                 coll.drop().await?;
                 return Ok(affected(0, None));
             }
-            m => return Err(Error::Other(format!("unsupported method: {m} (find, findOne, aggregate, countDocuments, distinct, insertOne/Many, updateOne/Many, deleteOne/Many, drop)"))),
+            "createIndex" => {
+                let mut index = doc! { "key": to_doc(arg(0))? };
+                index.extend(to_doc(arg(1))?);
+                if !index.contains_key("name") {
+                    // Server default naming: field_1_other_-1.
+                    let key = index.get_document("key").cloned().unwrap_or_default();
+                    let name: Vec<String> = key.iter().map(|(k, v)| format!("{k}_{}", self::text(v.clone()))).collect();
+                    index.insert("name", name.join("_"));
+                }
+                let db = self.client.database(&call.db.clone().unwrap_or_else(|| self.db.clone()));
+                let reply = db.run_command(doc! { "createIndexes": &call.coll, "indexes": [index] }).await?;
+                return Ok(table(vec![reply]));
+            }
+            m => return Err(Error::Other(format!("unsupported method: {m} (find, findOne, aggregate, countDocuments, distinct, insertOne/Many, updateOne/Many, deleteOne/Many, drop, createIndex)"))),
         };
         Ok(table(docs))
     }

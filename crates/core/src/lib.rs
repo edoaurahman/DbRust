@@ -337,6 +337,39 @@ impl Default for Page<'_> {
     }
 }
 
+/// Statements the navigator offers for a table: (label, SQL). Opened in a script for review,
+/// never run directly. Mongo: mongosh calls.
+pub fn table_ops(driver: Driver, schema: &str, table: &str, view: bool) -> Vec<(&'static str, String)> {
+    if driver == Driver::MongoDb {
+        let t = format!("db.getSiblingDB({}).getCollection({})", serde_json::Value::String(schema.into()), serde_json::Value::String(table.into()));
+        return vec![("🧹 Delete all documents…", format!("{t}.deleteMany({{}})")), ("🗑 Drop collection…", format!("{t}.drop()"))];
+    }
+    if driver == Driver::Redis {
+        return vec![("🗑 Delete key…", format!("DEL {}", kv::quote(table)))];
+    }
+    let full = format!("{}.{}", quote_ident(schema), quote_ident(table));
+    if view {
+        return vec![("🗑 Drop view…", format!("DROP VIEW {full};"))];
+    }
+    let truncate = match driver {
+        Driver::Sqlite => format!("DELETE FROM {full};"),
+        _ => format!("TRUNCATE TABLE {full};"),
+    };
+    vec![("🧹 Truncate…", truncate), ("🗑 Drop table…", format!("DROP TABLE {full};"))]
+}
+
+/// CREATE TABLE template for a schema (navigator "Create table…").
+pub fn create_table_template(driver: Driver, schema: &str) -> String {
+    let full = format!("{}.{}", quote_ident(schema), quote_ident("new_table"));
+    match driver {
+        Driver::MongoDb => format!("db.getSiblingDB({}).createCollection(\"new_collection\", {{}})", serde_json::Value::String(schema.into())),
+        Driver::SqlServer => format!("CREATE TABLE {full} (\n    id int IDENTITY PRIMARY KEY,\n    name nvarchar(200) NOT NULL,\n    created_at datetime2 DEFAULT SYSDATETIME()\n);"),
+        Driver::ClickHouse => format!("CREATE TABLE {full} (\n    id UInt64,\n    name String,\n    created_at DateTime DEFAULT now()\n) ENGINE = MergeTree ORDER BY id;"),
+        Driver::Sqlite => format!("CREATE TABLE {full} (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL,\n    created_at TEXT DEFAULT CURRENT_TIMESTAMP\n);"),
+        _ => format!("CREATE TABLE {full} (\n    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n    name text NOT NULL,\n    created_at timestamptz DEFAULT now()\n);"),
+    }
+}
+
 /// SELECT for one page of a table (or the Mongo / Redis equivalent).
 pub fn page_query(driver: Driver, schema: &str, table: &str, p: &Page) -> String {
     match driver {
@@ -704,6 +737,77 @@ impl Session {
         Ok(group_er(&self.run(&sql).await?.rows))
     }
 
+    /// CREATE statement of a table or view (DBeaver's "DDL" tab). Mongo: indexes + validator.
+    pub async fn ddl(&self, schema: &str, table: &str) -> Result<String> {
+        let lit = |v: &str| self.driver().lit(v);
+        let (s, t) = (lit(schema), lit(table));
+        let full = format!("{}.{}", quote_ident(schema), quote_ident(table));
+        let text = |sql: String| async move { Ok::<_, Error>(self.run(&sql).await?.rows.iter().map(|r| cell(r, 0)).collect::<Vec<_>>()) };
+        match self {
+            Self::Pg(_) => {
+                let rel = format!("{}::regclass", lit(&full));
+                if let Some(v) = text(format!("SELECT pg_get_viewdef({rel}, true) WHERE (SELECT relkind FROM pg_class WHERE oid = {rel}) IN ('v', 'm')")).await?.pop() {
+                    return Ok(format!("CREATE OR REPLACE VIEW {full} AS\n{}", v.trim_end()));
+                }
+                let cols = text(format!(
+                    "SELECT '    ' || quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) \
+                     || COALESCE(' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid), '') || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END \
+                     FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                     WHERE a.attrelid = {rel} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+                ))
+                .await?;
+                let cons = text(format!(
+                    "SELECT '    CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid) FROM pg_constraint \
+                     WHERE conrelid = {rel} AND contype IN ('p', 'u', 'f', 'c', 'x') ORDER BY contype = 'p' DESC, conname"
+                ))
+                .await?;
+                let idx = text(format!(
+                    "SELECT indexdef || ';' FROM pg_indexes i WHERE schemaname = {s} AND tablename = {t} \
+                     AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = (quote_ident(i.schemaname) || '.' || quote_ident(i.indexname))::regclass) \
+                     ORDER BY indexname"
+                ))
+                .await?;
+                let body = cols.into_iter().chain(cons).collect::<Vec<_>>().join(",\n");
+                Ok(format!("CREATE TABLE {full} (\n{body}\n);{}", idx.iter().map(|i| format!("\n{i}")).collect::<String>()))
+            }
+            Self::Mssql(_) => {
+                let obj = lit(&format!("[{}].[{}]", schema.replace(']', "]]"), table.replace(']', "]]")));
+                if let Some(v) = text(format!("SELECT OBJECT_DEFINITION(OBJECT_ID({obj})) WHERE OBJECTPROPERTY(OBJECT_ID({obj}), 'IsView') = 1")).await?.pop() {
+                    return Ok(v);
+                }
+                let cols = text(format!(
+                    "SELECT '    ' + QUOTENAME(c.name) + ' ' + ty.name \
+                     + CASE WHEN ty.name IN ('varchar','char','varbinary','binary') THEN '(' + IIF(c.max_length = -1, 'max', CAST(c.max_length AS varchar)) + ')' \
+                       WHEN ty.name IN ('nvarchar','nchar') THEN '(' + IIF(c.max_length = -1, 'max', CAST(c.max_length / 2 AS varchar)) + ')' \
+                       WHEN ty.name IN ('decimal','numeric') THEN '(' + CAST(c.precision AS varchar) + ',' + CAST(c.scale AS varchar) + ')' ELSE '' END \
+                     + IIF(c.is_identity = 1, ' IDENTITY', '') + IIF(c.is_nullable = 1, ' NULL', ' NOT NULL') \
+                     + ISNULL(' DEFAULT ' + dc.definition, '') \
+                     FROM sys.columns c JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
+                     LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id \
+                     WHERE c.object_id = OBJECT_ID({obj}) ORDER BY c.column_id"
+                ))
+                .await?;
+                let pk = text(format!(
+                    "SELECT '    CONSTRAINT ' + QUOTENAME(i.name) + ' PRIMARY KEY (' + STRING_AGG(QUOTENAME(c.name), ', ') WITHIN GROUP (ORDER BY ic.key_ordinal) + ')' \
+                     FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                     JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                     WHERE i.object_id = OBJECT_ID({obj}) AND i.is_primary_key = 1 GROUP BY i.name"
+                ))
+                .await?;
+                let body = cols.into_iter().chain(pk).collect::<Vec<_>>().join(",\n");
+                // ponytail: foreign keys, checks and secondary indexes not listed for SQL Server.
+                Ok(format!("CREATE TABLE {} (\n{body}\n);", format!("[{}].[{}]", schema.replace(']', "]]"), table.replace(']', "]]"))))
+            }
+            Self::ClickHouse(_) => Ok(text(format!("SHOW CREATE TABLE {full}")).await?.join("\n").replace("\\n", "\n")),
+            Self::Sqlite(_) => {
+                let sql = format!("SELECT sql || ';' FROM {}.sqlite_schema WHERE tbl_name = {t} AND sql IS NOT NULL ORDER BY type = 'table' DESC, name", quote_ident(schema));
+                Ok(text(sql).await?.join("\n\n"))
+            }
+            Self::Mongo(c) => c.ddl(schema, table).await,
+            Self::Redis(_) => Err(Error::Other("Redis keys have no DDL".into())),
+        }
+    }
+
     async fn column0(&self, sql: &str) -> Result<Vec<String>> {
         Ok(self.run(sql).await?.rows.iter().map(|r| cell(r, 0)).collect())
     }
@@ -879,6 +983,8 @@ mod tests {
         s.run(&format!("DROP TABLE IF EXISTS dbrust_t; CREATE TABLE dbrust_t (id int PRIMARY KEY, name {text}); INSERT INTO dbrust_t VALUES (1, 'a'), (2, 'b')")).await.unwrap();
         let c = s.columns(schema, "dbrust_t").await.unwrap();
         assert!(c[0].pk && !c[1].pk, "pk detection");
+        let ddl = s.ddl(schema, "dbrust_t").await.unwrap();
+        assert!(ddl.starts_with("CREATE TABLE") && ddl.contains("PRIMARY KEY") && ddl.contains("name"), "{ddl}");
         let cols = ["id".to_string(), "name".to_string()];
         let row1 = [Some("1".to_string()), Some("a".to_string())];
         let sql = |keys: &[usize], c: &Change| change_sql(driver, schema, "dbrust_t", &cols, keys, c).unwrap();
@@ -962,6 +1068,9 @@ async fn mongo_live() {
     let r = s.run(r#"db.t.find({}).sort({"_id": 1})"#).await.unwrap();
     assert_eq!(r.rows.len(), 2, "{r:?}");
     assert_eq!(r.rows[0], vec![Some("2".into()), Some("it's".into()), Some("8".into()), Some(r#"{"y":2}"#.into())]);
+    s.run(r#"db.t.createIndex({"name": 1}, {"unique": true})"#).await.ok();
+    let ddl = s.ddl("dbrust_test", "t").await.unwrap();
+    assert!(ddl.contains("createCollection(\"t\"") && ddl.contains(r#"createIndex({"name":1}"#) && ddl.contains("unique"), "{ddl}");
     let gone = ch(&Change::Delete(&[Some("99".into()), None, None, None]));
     assert!(s.save(&[gone]).await.unwrap_err().to_string().contains("change 1 matched no row"));
     s.run(r#"{"dropDatabase": 1}"#).await.unwrap();
@@ -1069,4 +1178,28 @@ fn splits_scripts() {
     assert_eq!(statement_at(s, s.find("PERFORM").unwrap()), Some("DO $$ BEGIN PERFORM 1; END $$"));
     assert_eq!(statement_at(s, 8), Some("select 1"), "caret right after the ;");
     assert_eq!(statement_at("select $1", 0), Some("select $1"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sqlite_ddl() {
+    let path = std::env::temp_dir().join(format!("dbrust-ddl-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT); CREATE INDEX t_n ON t(n);").unwrap();
+    let s = connect(&Config { driver: Driver::Sqlite, host: path.display().to_string(), ..Default::default() }).await.unwrap();
+    assert_eq!(s.ddl("main", "t").await.unwrap(), "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT);\n\nCREATE INDEX t_n ON t(n);");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+#[test]
+fn table_ops_and_templates() {
+    let ops = table_ops(Driver::Postgres, "s", "t\"x", false);
+    assert_eq!(ops.iter().map(|o| o.1.as_str()).collect::<Vec<_>>(), ["TRUNCATE TABLE \"s\".\"t\"\"x\";", "DROP TABLE \"s\".\"t\"\"x\";"]);
+    assert_eq!(table_ops(Driver::Sqlite, "main", "t", false)[0].1, "DELETE FROM \"main\".\"t\";");
+    assert_eq!(table_ops(Driver::Postgres, "s", "v", true)[0].1, "DROP VIEW \"s\".\"v\";");
+    assert!(table_ops(Driver::MongoDb, "db", "c", false)[1].1.ends_with(".getCollection(\"c\").drop()"));
+    for d in Driver::ALL {
+        assert!(!create_table_template(d, "s").is_empty());
+    }
 }

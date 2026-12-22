@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use dbrust_core::{Column, Relation};
+use dbrust_core::{Column, Driver, Relation};
 use eframe::egui::{self, CollapsingHeader};
 
 #[derive(Default)]
@@ -24,6 +24,10 @@ pub enum Nav {
     RefreshSchema(String),
     Er(String),
     RefreshTable(String, String),
+    /// Open this SQL in a new script for review (DDL actions).
+    Script(String),
+    /// "Create table…" template for a schema.
+    CreateTable(String),
 }
 
 /// Context-menu item that pushes `nav` and closes the menu.
@@ -46,6 +50,7 @@ pub struct Tree<'a> {
     /// `Some` when "Show all databases" is on.
     pub databases: Option<&'a [String]>,
     pub schemas: &'a BTreeMap<String, Schema>,
+    pub driver: Driver,
 }
 
 /// Connection > [Databases > db >] Schemas > schema > Tables/Views > relation > columns.
@@ -91,7 +96,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree) -> Vec<Nav> {
                     .header_response
                     .context_menu(|ui| item(ui, "⟳ Refresh", &mut out, || Nav::Refresh));
             }
-            None => schemas_node(ui, tree.schemas, &mut out),
+            None => schemas_node(ui, tree.schemas, tree.driver, &mut out),
         });
     r.header_response.on_hover_text(tree.hint).context_menu(|ui| {
         item(ui, "📝 New SQL Script", &mut out, || Nav::NewScript);
@@ -112,7 +117,7 @@ fn database_node(ui: &mut egui::Ui, db: &str, tree: &Tree, out: &mut Vec<Nav>) {
         CollapsingHeader::new(egui::RichText::new(format!("🛢 {db}")).strong())
             .id_salt(("db", db))
             .default_open(true)
-            .show(ui, |ui| schemas_node(ui, tree.schemas, out))
+            .show(ui, |ui| schemas_node(ui, tree.schemas, tree.driver, out))
             .header_response
             .context_menu(|ui| {
                 item(ui, "✏ Edit Connection…", out, || Nav::EditConnection);
@@ -129,17 +134,17 @@ fn database_node(ui: &mut egui::Ui, db: &str, tree: &Tree, out: &mut Vec<Nav>) {
     r.context_menu(|ui| item(ui, "⚡ Connect", out, || Nav::SwitchDb(db.to_owned())));
 }
 
-fn schemas_node(ui: &mut egui::Ui, schemas: &BTreeMap<String, Schema>, out: &mut Vec<Nav>) {
+fn schemas_node(ui: &mut egui::Ui, schemas: &BTreeMap<String, Schema>, driver: Driver, out: &mut Vec<Nav>) {
     CollapsingHeader::new("📂 Schemas")
         .default_open(true)
         .show(ui, |ui| {
             for (name, schema) in schemas {
-                schema_node(ui, name, schema, out);
+                schema_node(ui, name, schema, driver, out);
             }
         });
 }
 
-fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, out: &mut Vec<Nav>) {
+fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, driver: Driver, out: &mut Vec<Nav>) {
     let r = CollapsingHeader::new(format!("🗁 {name}"))
         .id_salt(("schema", name))
         .show(ui, |ui| {
@@ -154,7 +159,7 @@ fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, out: &mut Vec<Nav
                     .default_open(!view)
                     .show(ui, |ui| {
                         for rel in items {
-                            relation_node(ui, name, rel, schema.columns.get(&rel.name), out);
+                            relation_node(ui, name, rel, schema.columns.get(&rel.name), driver, out);
                         }
                     });
             }
@@ -164,6 +169,9 @@ fn schema_node(ui: &mut egui::Ui, name: &str, schema: &Schema, out: &mut Vec<Nav
     }
     r.header_response.context_menu(|ui| {
         item(ui, "🔀 ER Diagram", out, || Nav::Er(name.to_owned()));
+        if driver != Driver::Redis {
+            item(ui, "➕ Create table…", out, || Nav::CreateTable(name.to_owned()));
+        }
         item(ui, "⟳ Refresh", out, || {
             Nav::RefreshSchema(name.to_owned())
         });
@@ -175,6 +183,7 @@ fn relation_node(
     schema: &str,
     rel: &Relation,
     cols: Option<&Vec<Column>>,
+    driver: Driver,
     out: &mut Vec<Nav>,
 ) {
     let icon = if rel.view { "👁" } else { "▦" };
@@ -210,6 +219,11 @@ fn relation_node(
             let (s, t) = key();
             Nav::Select(s, t)
         });
+        ui.separator();
+        // Destructive statements open in a script to review and run, never directly.
+        for (label, sql) in dbrust_core::table_ops(driver, schema, &rel.name, rel.view) {
+            item(ui, label, out, || Nav::Script(sql));
+        }
         ui.separator();
         item(ui, "⟳ Refresh", out, || {
             let (s, t) = key();

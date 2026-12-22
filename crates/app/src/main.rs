@@ -382,6 +382,12 @@ impl App {
                 }
                 continue;
             }
+            if let Reply::Ddl(tab, r) = reply {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    (t.ddl, t.ddl_loading) = (Some(r), false);
+                }
+                continue;
+            }
             if let Reply::Script(tab, done) = reply {
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                     t.out.script(done);
@@ -418,7 +424,7 @@ impl App {
                         }
                     }
                 }
-                Reply::Result(..) | Reply::Script(..) | Reply::Saved(..) | Reply::Counted(..) | Reply::Note(..) | Reply::Er(..) | Reply::Test(_) => {
+                Reply::Result(..) | Reply::Script(..) | Reply::Ddl(..) | Reply::Saved(..) | Reply::Counted(..) | Reply::Note(..) | Reply::Er(..) | Reply::Test(_) => {
                     unreachable!("handled above")
                 }
             }
@@ -578,6 +584,7 @@ impl App {
                             active_db: &c.profile.dbname,
                             databases: (c.profile.show_all && !c.databases.is_empty()).then_some(c.databases.as_slice()),
                             schemas: &c.schemas,
+                            driver: c.profile.driver,
                         };
                         (c.id, ui.push_id(c.id, |ui| navigator::show(ui, &tree)).inner)
                     })
@@ -632,6 +639,11 @@ impl App {
                     Some(i) => self.active = i,
                     None => self.add_tab(id, Kind::Er(s)),
                 }
+            }
+            Nav::Script(sql) => self.add_tab(id, Kind::Sql(sql)),
+            Nav::CreateTable(s) => {
+                let driver = self.conn(id).map_or_else(Default::default, |c| c.profile.driver);
+                self.add_tab(id, Kind::Sql(dbrust_core::create_table_template(driver, &s)));
             }
             Nav::Select(s, t) => {
                 let driver = self.conn(id).map_or_else(Default::default, |c| c.profile.driver);
@@ -761,6 +773,10 @@ impl App {
                     }
                     ctx.request_repaint();
                 });
+            }
+            Some(Action::Ddl(schema, table)) => {
+                let tab = &self.tabs[self.active];
+                self.worker.send(conn, Cmd::Ddl(tab.id, schema, table));
             }
             Some(Action::LoadEr(schema)) => {
                 let tab = &mut self.tabs[self.active];
