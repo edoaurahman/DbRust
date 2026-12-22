@@ -796,7 +796,7 @@ impl Session {
                 .await?;
                 let body = cols.into_iter().chain(pk).collect::<Vec<_>>().join(",\n");
                 // ponytail: foreign keys, checks and secondary indexes not listed for SQL Server.
-                Ok(format!("CREATE TABLE {} (\n{body}\n);", format!("[{}].[{}]", schema.replace(']', "]]"), table.replace(']', "]]"))))
+                Ok(format!("CREATE TABLE [{}].[{}] (\n{body}\n);", schema.replace(']', "]]"), table.replace(']', "]]")))
             }
             Self::ClickHouse(_) => Ok(text(format!("SHOW CREATE TABLE {full}")).await?.join("\n").replace("\\n", "\n")),
             Self::Sqlite(_) => {
