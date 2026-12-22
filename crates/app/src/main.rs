@@ -306,10 +306,14 @@ impl App {
         if tab.out.busy {
             return;
         }
+        let conn = tab.conn;
         if script && matches!(tab.kind, Kind::Sql(_)) && !matches!(driver, dbrust_core::Driver::Redis | dbrust_core::Driver::MongoDb) {
             if let Some(stmts) = tab.script() {
                 tab.out.busy = true;
-                self.worker.send(tab.conn, Cmd::Script(tab.id, stmts));
+                self.worker.send(conn, Cmd::Script(tab.id, stmts.clone()));
+                if let Some(c) = self.conn_mut(conn) {
+                    stmts.iter().for_each(|s| c.profile.remember(s));
+                }
             }
             return;
         }
@@ -317,6 +321,13 @@ impl App {
             Kind::Sql(_) => tab.query_at_caret(&self.ctx, driver),
             _ => tab.query(driver),
         };
+        if matches!(tab.kind, Kind::Sql(_))
+            && let Some(sql) = sql.clone()
+            && let Some(c) = self.conn_mut(conn)
+        {
+            c.profile.remember(&sql);
+        }
+        let tab = &mut self.tabs[self.active];
         if let Some(sql) = sql {
             tab.out.fetched_size = tab.out.page();
             tab.out.busy = true;
@@ -493,6 +504,29 @@ impl App {
                 self.execute();
             }
             let script = can_run && matches!(self.tabs[self.active].kind, Kind::Sql(_));
+            let history = self.conn(self.tabs[self.active].conn).map(|c| c.profile.history.clone()).unwrap_or_default();
+            let mut open_sql = None;
+            ui.add_enabled_ui(!history.is_empty(), |ui| {
+                ui.menu_button("⟲ History", |ui| {
+                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                        for h in &history {
+                            let line: String = h.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let short: String = line.chars().take(90).collect();
+                            let label = if short.len() < line.len() { format!("{short}…") } else { short };
+                            if ui.button(egui::RichText::new(label).monospace()).on_hover_text(h.as_str()).clicked() {
+                                open_sql = Some(h.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_hover_text("Query history of this connection (opens in a new script)");
+            });
+            if let Some(sql) = open_sql {
+                let conn = self.tabs[self.active].conn;
+                self.add_tab(conn, Kind::Sql(sql));
+            }
             if ui
                 .add_enabled(script, egui::Button::new("⏩ Script"))
                 .on_hover_text("Run every statement, one result tab each (Alt+X)")

@@ -849,7 +849,7 @@ fn filter_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, mongo: bool) ->
             apply = Some(true);
         }
         ui.add_enabled_ui(!out.history.is_empty(), |ui| {
-            ui.menu_button("🕘", |ui| {
+            ui.menu_button("⟲", |ui| {
                 for h in out.history.clone() {
                     if ui.button(egui::RichText::new(&h).monospace()).clicked() {
                         out.where_sql = h;

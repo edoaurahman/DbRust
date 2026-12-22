@@ -80,7 +80,7 @@ impl Conn {
                     result = QueryResult { affected: Some(stmt.raw_execute()? as u64), ..Default::default() };
                     continue;
                 }
-                let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+                let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
                 let n = columns.len();
                 let mut rows = stmt.raw_query();
                 let mut out = Vec::new();

@@ -17,6 +17,8 @@ pub struct Profile {
     pub show_all: bool,
     pub tls: Tls,
     pub ssh: Ssh,
+    /// Queries run from the SQL editor, newest first.
+    pub history: Vec<String>,
 }
 
 impl Default for Profile {
@@ -32,6 +34,7 @@ impl Default for Profile {
             show_all: true,
             tls: Tls::Off,
             ssh: Ssh::default(),
+            history: Vec::new(),
         }
     }
 }
@@ -90,6 +93,18 @@ impl Profile {
             tls: self.tls,
             ssh: self.ssh.clone(),
         }
+    }
+
+    /// Remember a query run from the SQL editor (deduplicated, newest first).
+    pub fn remember(&mut self, sql: &str) {
+        const MAX: usize = 100;
+        let sql = sql.trim();
+        if sql.is_empty() {
+            return;
+        }
+        self.history.retain(|h| h != sql);
+        self.history.insert(0, sql.to_string());
+        self.history.truncate(MAX);
     }
 
     pub fn load_password(&self) -> String {
@@ -158,6 +173,7 @@ pub fn dialog(
                 save_password: profile.save_password,
                 tls: profile.tls,
                 ssh: std::mem::take(&mut profile.ssh),
+                history: std::mem::take(&mut profile.history),
                 ..Profile::for_driver(driver)
             };
         }
@@ -522,6 +538,17 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool) {
+    ui.label(label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .password(secret)
+            .desired_width(300.0),
+    );
+    ui.end_row();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,14 +563,15 @@ mod tests {
         assert!(split_uri_password("mongodb://host/?x=a:b@c").is_none());
         assert_eq!(percent_decode("100%"), "100%");
     }
-}
 
-fn field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool) {
-    ui.label(label);
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .password(secret)
-            .desired_width(300.0),
-    );
-    ui.end_row();
+    #[test]
+    fn remembers_history() {
+        let mut p = Profile::default();
+        for q in ["select 1", "  ", "select 2", "select 1 "] {
+            p.remember(q);
+        }
+        assert_eq!(p.history, ["select 1", "select 2"]);
+        (0..150).for_each(|i| p.remember(&format!("q{i}")));
+        assert_eq!((p.history.len(), p.history[0].as_str()), (100, "q149"));
+    }
 }
