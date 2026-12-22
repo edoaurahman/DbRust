@@ -554,7 +554,7 @@ impl App {
             ui.colored_label(color, "●");
             ui.label(text);
             ui.separator();
-            ui.label(&self.status);
+            ui.add(egui::Label::new(self.status.lines().next().unwrap_or_default()).truncate()).on_hover_text(&self.status);
         });
     }
 

@@ -93,6 +93,8 @@ pub struct Output {
     saving: usize,
     status: String,
     error: bool,
+    /// Full error text open in a dialog.
+    error_open: bool,
 }
 
 impl Output {
@@ -215,7 +217,30 @@ impl Output {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("dbrust_cancel"), true));
             }
         } else if self.error {
-            ui.colored_label(ui.visuals().error_fg_color, &self.status);
+            let first = self.status.lines().next().unwrap_or_default();
+            let r = ui.add(egui::Label::new(egui::RichText::new(first).color(ui.visuals().error_fg_color)).truncate().sense(egui::Sense::click()));
+            if r.on_hover_text("Click for the full message").clicked() || ui.small_button("Details…").clicked() {
+                self.error_open = true;
+            }
+            if self.error_open {
+                let m = egui::Modal::new(egui::Id::unique("dbrust_error")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(640.0);
+                    ui.heading("Error");
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&self.status).monospace()).selectable(true));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("📋 Copy").clicked() {
+                            ui.ctx().copy_text(self.status.clone());
+                        }
+                        ui.button("Close").clicked()
+                    })
+                    .inner
+                });
+                if m.inner || m.should_close() {
+                    self.error_open = false;
+                }
+            }
         } else {
             ui.label(&self.status);
         }
