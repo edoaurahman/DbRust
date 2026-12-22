@@ -123,6 +123,59 @@ pub fn text_table(cols: &[String], rows: &[Row]) -> String {
     out.join("\n") + "\n"
 }
 
+/// RFC 4180 CSV (quotes, doubled quotes, newlines in quotes). Tab-separated if the first
+/// line has tabs and no commas (Excel copy / TSV). Empty unquoted cells are NULL.
+pub fn parse_csv(text: &str) -> Vec<Vec<Option<String>>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first = text.lines().next().unwrap_or("");
+    let sep = if first.contains('\t') && !first.contains(',') { '\t' } else { ',' };
+    let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), String::new());
+    let (mut quoted, mut was_quoted) = (false, false);
+    let mut it = text.chars().peekable();
+    let end_cell = |cell: &mut String, was_quoted: &mut bool, row: &mut Vec<Option<String>>| {
+        let v = std::mem::take(cell);
+        row.push((!v.is_empty() || *was_quoted).then_some(v));
+        *was_quoted = false;
+    };
+    while let Some(c) = it.next() {
+        match c {
+            '"' if quoted && it.peek() == Some(&'"') => {
+                it.next();
+                cell.push('"');
+            }
+            '"' if quoted => quoted = false,
+            '"' if cell.is_empty() => (quoted, was_quoted) = (true, true),
+            c if quoted => cell.push(c),
+            c if c == sep => end_cell(&mut cell, &mut was_quoted, &mut row),
+            '\r' => {}
+            '\n' => {
+                end_cell(&mut cell, &mut was_quoted, &mut row);
+                rows.push(std::mem::take(&mut row));
+            }
+            c => cell.push(c),
+        }
+    }
+    if !cell.is_empty() || was_quoted || !row.is_empty() {
+        end_cell(&mut cell, &mut was_quoted, &mut row);
+        rows.push(row);
+    }
+    rows
+}
+
+/// Native "open file" dialog (zenity / kdialog). Blocks: call it off the UI thread.
+pub fn open_dialog(title: &str, filter: &str) -> Option<PathBuf> {
+    let tries: [(&str, Vec<String>); 2] = [
+        ("zenity", vec!["--file-selection".into(), format!("--title={title}"), format!("--file-filter={filter}"), "--file-filter=All files | *".into()]),
+        ("kdialog", vec!["--getopenfilename".into(), ".".into(), filter.split('|').nth(1).unwrap_or("*").trim().into()]),
+    ];
+    for (cmd, args) in tries {
+        let Ok(out) = std::process::Command::new(cmd).args(&args).output() else { continue };
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        return (out.status.success() && !path.is_empty()).then(|| path.into());
+    }
+    None
+}
+
 /// Native "save as" dialog via zenity/kdialog. Blocks: call it off the UI thread.
 // ponytail: Linux only, like the SQLite "open" picker; add the `rfd` crate for other desktops.
 pub fn save_dialog(name: &str) -> Option<PathBuf> {
@@ -137,6 +190,17 @@ pub fn save_dialog(name: &str) -> Option<PathBuf> {
         return (out.status.success() && !path.is_empty()).then(|| path.into());
     }
     None
+}
+
+#[test]
+fn parses_csv() {
+    let rows = parse_csv("\u{feff}id,name,note\r\n1,\"a, \"\"b\"\"\",\n2,\"multi\nline\",\"\"\n");
+    assert_eq!(rows, vec![
+        vec![Some("id".into()), Some("name".into()), Some("note".into())],
+        vec![Some("1".into()), Some("a, \"b\"".into()), None],
+        vec![Some("2".into()), Some("multi\nline".into()), Some(String::new())],
+    ]);
+    assert_eq!(parse_csv("a\tb\n1\t2"), vec![vec![Some("a".into()), Some("b".into())], vec![Some("1".into()), Some("2".into())]]);
 }
 
 #[test]

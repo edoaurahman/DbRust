@@ -774,6 +774,20 @@ impl App {
                     ctx.request_repaint();
                 });
             }
+            Some(Action::ImportCsv) => {
+                let slot = self.tabs[self.active].out.import.clone();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let Some(path) = export::open_dialog("Import CSV", "CSV / TSV | *.csv *.tsv *.txt") else { return };
+                    let r = std::fs::read(&path)
+                        .map(|b| export::parse_csv(&String::from_utf8_lossy(&b)))
+                        .map_err(|e| format!("Import failed: {e}"));
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(r);
+                    }
+                    ctx.request_repaint();
+                });
+            }
             Some(Action::Ddl(schema, table)) => {
                 let tab = &self.tabs[self.active];
                 self.worker.send(conn, Cmd::Ddl(tab.id, schema, table));

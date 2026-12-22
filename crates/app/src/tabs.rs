@@ -75,6 +75,8 @@ pub struct Output {
     /// Page size the shown rows were fetched with.
     pub fetched_size: u64,
     preview: Option<Vec<String>>,
+    /// CSV picked off the UI thread, waiting to become pending rows.
+    pub import: std::sync::Arc<std::sync::Mutex<Option<Result<Vec<Vec<Option<String>>>, String>>>>,
     /// "Execute script": one result per statement, and the one shown.
     pub results: Vec<(String, QueryResult)>,
     pub shown: usize,
@@ -233,6 +235,8 @@ pub enum Action {
     Columns(String, String),
     /// Load the DDL tab.
     Ddl(String, String),
+    /// Pick a CSV file and add its rows as pending inserts.
+    ImportCsv,
     /// Metadata the autocomplete wants loaded.
     Need(Vec<Need>),
 }
@@ -945,6 +949,47 @@ fn view_bar(ui: &mut egui::Ui, out: &mut Output) -> Option<Action> {
     act
 }
 
+/// CSV (header first) to pending rows in the grid's column order: (status, rows).
+fn csv_rows(columns: &[String], mut csv: Vec<Vec<Option<String>>>) -> ((bool, String), Vec<Vec<Option<Option<String>>>>) {
+    if csv.is_empty() {
+        return ((true, "CSV is empty".into()), Vec::new());
+    }
+    let head: Vec<String> = csv.remove(0).into_iter().map(|h| h.unwrap_or_default().trim().to_string()).collect();
+    let map: Vec<Option<usize>> = head.iter().map(|h| columns.iter().position(|c| c.eq_ignore_ascii_case(h))).collect();
+    let unknown: Vec<&str> = head.iter().zip(&map).filter(|(_, m)| m.is_none()).map(|(h, _)| h.as_str()).collect();
+    if map.iter().all(Option::is_none) {
+        return ((true, format!("No CSV column matches the table (header: {})", head.join(", "))), Vec::new());
+    }
+    let rows: Vec<_> = csv
+        .into_iter()
+        .filter(|r| r.iter().any(Option::is_some))
+        .map(|r| {
+            let mut row = vec![None; columns.len()];
+            // An empty cell stays unset, so the server DEFAULT (serial ids, timestamps) applies.
+            for (v, m) in r.into_iter().zip(&map) {
+                if let (Some(i), Some(v)) = (m, v) {
+                    row[*i] = Some(Some(v));
+                }
+            }
+            row
+        })
+        .collect();
+    let mut note = format!("📥 {} row(s) added from CSV: review, then Save", rows.len());
+    if !unknown.is_empty() {
+        note += &format!(" · ignored column(s): {}", unknown.join(", "));
+    }
+    ((false, note), rows)
+}
+
+#[test]
+fn csv_maps_columns() {
+    let cols = ["id".to_string(), "name".to_string(), "x".to_string()];
+    let csv = vec![vec![Some("Name".into()), Some("zzz".into()), Some("id".into())], vec![Some("a".into()), Some("q".into()), None], vec![None, None, None]];
+    let ((err, note), rows) = csv_rows(&cols, csv);
+    assert!(!err && note.contains("1 row(s)") && note.contains("zzz"), "{note}");
+    assert_eq!(rows, vec![vec![None, Some(Some("a".into())), None]]);
+}
+
 /// The result in the chosen view, plus the value panel. `keys` = editable (primary keys).
 fn results(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, keys: Option<&[usize]>, local_sort: bool, types: &[String]) -> Option<grid::Event> {
     let r = out.result.as_ref()?;
@@ -1098,6 +1143,18 @@ fn edit_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, e: &Editing, keys
     let mut act = None;
     let n = out.pending.count();
     let dirty = n > 0 && !out.busy;
+    let picked = out.import.lock().ok().and_then(|mut g| g.take());
+    match picked {
+        Some(Ok(csv)) => {
+            let (status, rows) = csv_rows(&r.columns, csv);
+            if !rows.is_empty() {
+                out.pending.import(rows);
+            }
+            (out.error, out.status) = status;
+        }
+        Some(Err(e)) => (out.error, out.status) = (true, e),
+        None => {}
+    }
     let statements = |p: &Pending| p.statements(e.driver, e.schema, e.table, &r.columns, &r.rows, keys).unwrap_or_default();
     let save_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
     ui.horizontal(|ui| {
@@ -1132,6 +1189,9 @@ fn edit_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, e: &Editing, keys
         if ui.add_enabled(any, egui::Button::new("➖ Delete")).on_hover_text("Delete selected rows (Delete)").clicked() {
             out.pending.delete(&r.rows, &picked);
             out.sel.clear();
+        }
+        if ui.add_enabled(!out.busy, egui::Button::new("📥 Import CSV")).on_hover_text("Add rows from a CSV/TSV file (header row = column names); review, then Save").clicked() {
+            act = Some(Action::ImportCsv);
         }
         ui.separator();
         if ui.add_enabled(n > 0, egui::Button::new("👁 SQL")).on_hover_text("Preview the statements Save will run").clicked() {

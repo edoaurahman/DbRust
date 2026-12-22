@@ -113,6 +113,12 @@ impl Pending {
         rows.len() + self.cur.inserted.len() - 1
     }
 
+    /// Imported rows as new rows (one undo step). `values[i]` follows `columns`; unset = None.
+    pub fn import(&mut self, values: Vec<Vec<Option<Option<String>>>>) {
+        self.checkpoint();
+        self.cur.inserted.extend(values);
+    }
+
     /// Copies rows as new ones, leaving key columns unset (they usually must be unique).
     pub fn duplicate(&mut self, rows: &[Row], which: &BTreeSet<usize>, keys: &[usize], ncols: usize) {
         let copies: Vec<Vec<Option<Option<String>>>> = which
