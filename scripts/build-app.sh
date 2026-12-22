@@ -13,19 +13,17 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/dbrust "$app/Contents/MacOS/dbrust"
 
-# Icon: Quick Look renders the SVG, sips scales it, iconutil packs the .icns.
+# Icon: packaging/dbrust.png is pre-rendered (1024px, transparent ~10% margin per Apple's grid).
+# ponytail: regenerate after editing the SVG:
+#   rsvg-convert -w 824 -h 824 packaging/dbrust.svg | magick - -background none -gravity center -extent 1024x1024 packaging/dbrust.png
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if qlmanage -t -s 1024 -o "$tmp" packaging/dbrust.svg >/dev/null 2>&1 && [[ -f $tmp/dbrust.svg.png ]]; then
-  mkdir "$tmp/AppIcon.iconset"
-  for s in 16 32 128 256 512; do
-    sips -z "$s" "$s" "$tmp/dbrust.svg.png" --out "$tmp/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
-    sips -z "$((s * 2))" "$((s * 2))" "$tmp/dbrust.svg.png" --out "$tmp/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
-  done
-  iconutil -c icns "$tmp/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-else
-  echo "warning: no icon (qlmanage failed on packaging/dbrust.svg)" >&2
-fi
+mkdir "$tmp/AppIcon.iconset"
+for s in 16 32 128 256 512; do
+  sips -z "$s" "$s" packaging/dbrust.png --out "$tmp/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
+  sips -z "$((s * 2))" "$((s * 2))" packaging/dbrust.png --out "$tmp/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$tmp/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
