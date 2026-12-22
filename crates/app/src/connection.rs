@@ -1,4 +1,4 @@
-use dbrust_core::{Config, Driver, Tls};
+use dbrust_core::{Config, Driver, Ssh, Tls};
 use eframe::egui;
 
 const KEYRING_SERVICE: &str = "dbrust";
@@ -16,6 +16,7 @@ pub struct Profile {
     pub save_password: bool,
     pub show_all: bool,
     pub tls: Tls,
+    pub ssh: Ssh,
 }
 
 impl Default for Profile {
@@ -30,6 +31,7 @@ impl Default for Profile {
             save_password: false,
             show_all: true,
             tls: Tls::Off,
+            ssh: Ssh::default(),
         }
     }
 }
@@ -86,6 +88,7 @@ impl Profile {
             password: password.into(),
             dbname: self.dbname.clone(),
             tls: self.tls,
+            ssh: self.ssh.clone(),
         }
     }
 
@@ -154,6 +157,7 @@ pub fn dialog(
                 host,
                 save_password: profile.save_password,
                 tls: profile.tls,
+                ssh: std::mem::take(&mut profile.ssh),
                 ..Profile::for_driver(driver)
             };
         }
@@ -263,6 +267,7 @@ pub fn dialog(
             }
             ui.checkbox(&mut profile.save_password, "Save password (OS keyring)");
         });
+        ssh_ui(ui, &mut profile.ssh);
         }
         ui.horizontal(|ui| {
             ui.weak("URL:");
@@ -306,6 +311,30 @@ pub fn dialog(
         *open = false;
     }
     act
+}
+
+/// Collapsible "SSH tunnel" group; uses the system ssh client (keys / agent / ~/.ssh/config).
+fn ssh_ui(ui: &mut egui::Ui, ssh: &mut Ssh) {
+    let title = if ssh.enabled() { format!("🔐 SSH tunnel: {}", ssh.host) } else { "🔐 SSH tunnel (off)".into() };
+    let hint = "Uses the system ssh client: keys, agent and ~/.ssh/config work; no password prompt.\nHost/Port above are as seen from the SSH host.";
+    egui::CollapsingHeader::new(title).id_salt("conn_ssh").show(ui, |ui| {
+        egui::Grid::new("conn_ssh_grid").num_columns(2).spacing([12.0, 8.0]).min_col_width(110.0).show(ui, |ui| {
+            ui.label("SSH host");
+            ui.add(egui::TextEdit::singleline(&mut ssh.host).hint_text("bastion.example.com or ~/.ssh/config alias").desired_width(300.0));
+            ui.end_row();
+            ui.label("SSH port");
+            ui.add(egui::DragValue::new(&mut ssh.port).range(0..=65535).custom_formatter(|v, _| if v == 0.0 { "default".into() } else { v.to_string() }));
+            ui.end_row();
+            ui.label("SSH user");
+            ui.add(egui::TextEdit::singleline(&mut ssh.user).hint_text("default").desired_width(300.0));
+            ui.end_row();
+            ui.label("Private key");
+            ui.add(egui::TextEdit::singleline(&mut ssh.key).hint_text("~/.ssh/id_ed25519 (empty: agent / default keys)").desired_width(300.0));
+            ui.end_row();
+        });
+    })
+    .header_response
+    .on_hover_text(hint);
 }
 
 #[derive(serde::Deserialize)]

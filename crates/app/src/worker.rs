@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use dbrust_core::{Column, Config, ErTable, QueryResult, Relation, Session};
+use dbrust_core::{Column, Config, ErTable, Live, QueryResult, Relation, Session};
 use eframe::egui;
 
 pub type RunResult = Result<(QueryResult, Duration), String>;
@@ -50,7 +50,7 @@ pub enum Reply {
     Error(String),
 }
 
-type Sessions = Arc<Mutex<HashMap<ConnId, Arc<Session>>>>;
+type Sessions = Arc<Mutex<HashMap<ConnId, Arc<Live>>>>;
 
 /// Owns a tokio runtime on a background thread so the UI never blocks on the network.
 /// One worker serves every connection; messages are tagged with `ConnId`.
@@ -118,7 +118,7 @@ async fn serve(
             Cmd::Test(config) => {
                 tokio::spawn(async move {
                     let r = async {
-                        dbrust_core::connect(&config).await?.version().await
+                        dbrust_core::open(&config).await?.version().await
                     };
                     reply(Reply::Test(r.await.map_err(|e| e.to_string())));
                 });
@@ -150,8 +150,8 @@ async fn serve(
         }
     }
 }
-async fn connect(config: &Config) -> dbrust_core::Result<(Session, Vec<String>, Vec<String>)> {
-    let s = dbrust_core::connect(config).await?;
+async fn connect(config: &Config) -> dbrust_core::Result<(Live, Vec<String>, Vec<String>)> {
+    let s = dbrust_core::open(config).await?;
     let schemas = s.schemas().await?;
     let dbs = s.databases().await?;
     Ok((s, schemas, dbs))

@@ -3,6 +3,9 @@ mod kv;
 mod mongo;
 mod mssql;
 mod sqlite;
+mod ssh;
+
+pub use ssh::Ssh;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -172,6 +175,8 @@ pub struct Config {
     pub password: String,
     pub dbname: String,
     pub tls: Tls,
+    /// Optional SSH tunnel to reach `host:port` (see `open`).
+    pub ssh: Ssh,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -238,6 +243,34 @@ pub enum Session {
     Redis(kv::Conn),
     Mongo(mongo::Conn),
     Sqlite(sqlite::Conn),
+}
+
+/// A session plus the SSH tunnel it runs through (kept alive as long as this lives).
+pub struct Live {
+    pub session: Session,
+    _tunnel: Option<ssh::Tunnel>,
+}
+
+impl std::ops::Deref for Live {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.session
+    }
+}
+
+/// `connect`, through the SSH tunnel when one is configured.
+pub async fn open(c: &Config) -> Result<Live> {
+    if !c.ssh.enabled() || c.driver == Driver::Sqlite {
+        return Ok(Live { session: connect(c).await?, _tunnel: None });
+    }
+    if c.host.starts_with("mongodb") {
+        return Err(Error::Other("SSH tunnel needs Host mode (not a connection string)".into()));
+    }
+    let tunnel = c.ssh.open(&c.host, c.port).await?;
+    // TLS certificates name the real host, not 127.0.0.1: only "Require" (no host check) fits a tunnel
+    // unless the server cert lists localhost. ponytail: SNI/host override for Verify through SSH.
+    let local = Config { host: "127.0.0.1".into(), port: tunnel.local_port, ..c.clone() };
+    Ok(Live { session: connect(&local).await?, _tunnel: Some(tunnel) })
 }
 
 pub async fn connect(c: &Config) -> Result<Session> {
@@ -800,6 +833,7 @@ mod tests {
             password: std::env::var("DBRUST_TEST_PG_PASSWORD").unwrap_or_default(),
             dbname: driver.default_db().into(),
             tls: std::env::var("DBRUST_TEST_PG_TLS").map_or(Tls::Off, |_| Tls::Require),
+            ssh: Ssh::default(),
         };
         if cfg.tls != Tls::Off {
             // Self-signed test server: "Verify full" must refuse it.
@@ -862,6 +896,7 @@ async fn tls_live() {
         password: std::env::var("DBRUST_TEST_TLS_PASSWORD").unwrap_or_default(),
         dbname: driver.default_db().into(),
         tls: Tls::Require,
+        ssh: Ssh::default(),
     };
     let q = match driver {
         Driver::Redis => "PING",
@@ -893,4 +928,33 @@ async fn mongo_live() {
     let n = s.run(&count_query(Driver::MongoDb, "dbrust_test", "t", &p).unwrap()).await.unwrap();
     assert_eq!(n.rows[0][0].as_deref(), Some("1"));
     s.run(r#"{"dropDatabase": 1}"#).await.unwrap();
+}
+
+/// SSH tunnel to a Postgres only the SSH host can reach:
+/// DBRUST_TEST_SSH="user@host:port:/key" DBRUST_TEST_SSH_DB="pg-host:5432:password" cargo test ssh_live
+#[cfg(test)]
+#[tokio::test]
+async fn ssh_live() {
+    let (Ok(ssh), Ok(db)) = (std::env::var("DBRUST_TEST_SSH"), std::env::var("DBRUST_TEST_SSH_DB")) else { return };
+    let (user, rest) = ssh.split_once('@').unwrap();
+    let [host, port, key] = rest.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("user@host:port:key") };
+    let [db_host, db_port, password] = db.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("host:port:password") };
+    let ssh = Ssh { host: host.into(), port: port.parse().unwrap(), user: user.into(), key: key.into() };
+    let cfg = Config {
+        driver: Driver::Postgres,
+        host: db_host.into(),
+        port: db_port.parse().unwrap(),
+        user: "postgres".into(),
+        password: password.into(),
+        dbname: "postgres".into(),
+        ssh,
+        ..Default::default()
+    };
+    let live = open(&cfg).await.unwrap();
+    assert_eq!(live.run("SELECT 1").await.unwrap().rows, vec![vec![Some("1".into())]]);
+    // A wrong key must fail fast with ssh's message, not hang on a prompt.
+    let bad = Config { ssh: Ssh { key: "/nonexistent".into(), ..cfg.ssh.clone() }, ..cfg.clone() };
+    let t = std::time::Instant::now();
+    let err = open(&bad).await.err().expect("bad key must fail").to_string();
+    assert!(err.contains("SSH tunnel failed") && t.elapsed().as_secs() < 15, "{err}");
 }
