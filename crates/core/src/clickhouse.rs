@@ -1,13 +1,14 @@
 //! ClickHouse over its HTTP interface (no extra dependency).
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 
 use crate::{Config, Error, QueryResult, Result};
 
 pub struct Conn {
+    tls: Option<tokio_native_tls::TlsConnector>,
     host: String,
     port: u16,
     user: String,
@@ -21,6 +22,7 @@ pub async fn connect(c: &Config) -> Result<Conn> {
         return Err(Error::Other("host/user/password must not contain line breaks".into()));
     }
     let conn = Conn {
+        tls: c.tls.connector()?.map(Into::into),
         host: c.host.clone(),
         port: c.port,
         user: c.user.clone(),
@@ -36,9 +38,9 @@ impl Conn {
         Ok(parse_tsv(&String::from_utf8_lossy(&self.post(sql).await?)))
     }
 
-    // ponytail: plain HTTP (8123), one connection per query; add TLS (8443) / keep-alive when needed.
+    // ponytail: one connection per query (HTTP/1.0); add keep-alive if latency matters.
     async fn post(&self, sql: &str) -> Result<Vec<u8>> {
-        let mut tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         let head = format!(
             "POST /?database={}&default_format=TabSeparatedWithNames HTTP/1.0\r\n\
              Host: {}\r\nX-ClickHouse-User: {}\r\nX-ClickHouse-Key: {}\r\n\
@@ -49,10 +51,14 @@ impl Conn {
             self.password,
             sql.len()
         );
-        tcp.write_all(head.as_bytes()).await?;
-        tcp.write_all(sql.as_bytes()).await?;
-        let mut raw = Vec::new();
-        tcp.read_to_end(&mut raw).await?;
+        let req = [head.as_bytes(), sql.as_bytes()].concat();
+        let raw = match &self.tls {
+            Some(tls) => {
+                let s = tls.connect(&self.host, tcp).await.map_err(|e| Error::Other(format!("TLS: {e}")))?;
+                exchange(s, &req).await?
+            }
+            None => exchange(tcp, &req).await?,
+        };
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
@@ -67,6 +73,13 @@ impl Conn {
         }
         Ok(body)
     }
+}
+
+async fn exchange(mut s: impl AsyncRead + AsyncWrite + Unpin, req: &[u8]) -> Result<Vec<u8>> {
+    s.write_all(req).await?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await?;
+    Ok(raw)
 }
 
 fn urlencode(s: &str) -> String {

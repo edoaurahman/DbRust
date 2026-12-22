@@ -50,6 +50,13 @@ pub async fn connect(c: &Config) -> Result<Conn> {
         cred.source = Some("admin".into());
         opts.credential = Some(cred);
     }
+    // URI mode keeps its own tls=… options unless the dialog asks for TLS.
+    if c.tls != crate::Tls::Off {
+        let mut t = mongodb::options::TlsOptions::default();
+        t.allow_invalid_certificates = Some(c.tls == crate::Tls::Require);
+        t.allow_invalid_hostnames = Some(c.tls == crate::Tls::Require);
+        opts.tls = Some(mongodb::options::Tls::Enabled(t));
+    }
     opts.app_name = Some("DbRust".into());
     opts.server_selection_timeout = Some(std::time::Duration::from_secs(8));
     let db = if c.dbname.is_empty() { "admin".to_owned() } else { c.dbname.clone() };

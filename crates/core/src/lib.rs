@@ -125,6 +125,44 @@ impl Driver {
     }
 }
 
+/// Transport encryption (Postgres sslmode-like, applied to every network driver).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Tls {
+    /// Plain TCP.
+    #[default]
+    Off,
+    /// Encrypted, certificate not checked (self-signed servers).
+    Require,
+    /// Encrypted, certificate and host name verified.
+    Verify,
+}
+
+impl Tls {
+    pub const ALL: [Tls; 3] = [Self::Off, Self::Require, Self::Verify];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Require => "Require",
+            Self::Verify => "Verify full",
+        }
+    }
+
+    /// native-tls connector for this mode (`None` = plain).
+    fn connector(self) -> Result<Option<native_tls::TlsConnector>> {
+        if self == Self::Off {
+            return Ok(None);
+        }
+        let insecure = self == Self::Require;
+        native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(insecure)
+            .danger_accept_invalid_hostnames(insecure)
+            .build()
+            .map(Some)
+            .map_err(|e| Error::Other(format!("TLS: {e}")))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub driver: Driver,
@@ -133,6 +171,7 @@ pub struct Config {
     pub user: String,
     pub password: String,
     pub dbname: String,
+    pub tls: Tls,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -217,7 +256,6 @@ pub async fn connect(c: &Config) -> Result<Session> {
         .map_err(|_| Error::Other("connection timed out".into()))?
 }
 
-// ponytail: NoTls only; add tokio-postgres-rustls when remote/TLS servers needed.
 async fn pg_connect(c: &Config) -> Result<Client> {
     let mut cfg = tokio_postgres::Config::new();
     cfg.host(&c.host)
@@ -228,12 +266,14 @@ async fn pg_connect(c: &Config) -> Result<Client> {
     if !c.password.is_empty() {
         cfg.password(&c.password);
     }
-    let (client, connection) = cfg.connect(NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            eprintln!("connection error: {e}");
-        }
-    });
+    let Some(tls) = c.tls.connector()? else {
+        let (client, connection) = cfg.connect(NoTls).await?;
+        tokio::spawn(connection);
+        return Ok(client);
+    };
+    cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
+    let (client, connection) = cfg.connect(postgres_native_tls::MakeTlsConnector::new(tls)).await?;
+    tokio::spawn(connection);
     Ok(client)
 }
 
@@ -739,7 +779,7 @@ mod tests {
         assert!(t[1].columns[0].pk);
     }
 
-    /// Requires a running server: DBRUST_TEST_PG_USER=postgres [DBRUST_TEST_PG_PASSWORD=..] cargo test
+    /// Requires a running server: DBRUST_TEST_PG_USER=postgres [DBRUST_TEST_PG_PASSWORD=..] [DBRUST_TEST_PG_TLS=1] cargo test
     #[tokio::test]
     async fn roundtrip_against_server() {
         let Ok(user) = std::env::var("DBRUST_TEST_PG_USER") else {
@@ -752,7 +792,12 @@ mod tests {
             user,
             password: std::env::var("DBRUST_TEST_PG_PASSWORD").unwrap_or_default(),
             dbname: "postgres".into(),
+            tls: std::env::var("DBRUST_TEST_PG_TLS").map_or(Tls::Off, |_| Tls::Require),
         };
+        if cfg.tls != Tls::Off {
+            // Self-signed test server: "Verify full" must refuse it.
+            assert!(connect(&Config { tls: Tls::Verify, ..cfg.clone() }).await.is_err());
+        }
         let s = connect(&cfg).await.unwrap();
         let r = s.run("SELECT 1 AS a, NULL::text AS b").await.unwrap();
         assert_eq!(r.columns, ["a", "b"]);
@@ -782,4 +827,32 @@ mod tests {
         assert_eq!(s.run(names).await.unwrap().rows, vec![vec![Some("it's".into())], vec![None]]);
         s.run("DROP TABLE dbrust_t").await.unwrap();
     }
+}
+
+/// TLS against a live server with a self-signed certificate:
+/// DBRUST_TEST_TLS=redis:localhost:56380 (or clickhouse:host:8443, mongodb:host:27017) cargo test tls_live
+/// Require must connect and run a query; Verify full must refuse the certificate.
+#[cfg(test)]
+#[tokio::test]
+async fn tls_live() {
+    let Ok(spec) = std::env::var("DBRUST_TEST_TLS") else { return };
+    let [driver, host, port] = spec.splitn(3, ':').collect::<Vec<_>>()[..] else { panic!("driver:host:port") };
+    let driver = *Driver::ALL.iter().find(|d| d.scheme() == driver).expect("driver");
+    let cfg = Config {
+        driver,
+        host: host.into(),
+        port: port.parse().unwrap(),
+        user: std::env::var("DBRUST_TEST_TLS_USER").unwrap_or_default(),
+        password: std::env::var("DBRUST_TEST_TLS_PASSWORD").unwrap_or_default(),
+        dbname: driver.default_db().into(),
+        tls: Tls::Require,
+    };
+    let q = match driver {
+        Driver::Redis => "PING",
+        Driver::MongoDb => "{\"ping\": 1}",
+        _ => "SELECT 1",
+    };
+    connect(&cfg).await.unwrap().run(q).await.unwrap();
+    assert!(connect(&Config { tls: Tls::Off, ..cfg.clone() }).await.is_err(), "plain connect must fail on a TLS-only port");
+    assert!(connect(&Config { tls: Tls::Verify, ..cfg }).await.is_err(), "self-signed cert must be refused");
 }

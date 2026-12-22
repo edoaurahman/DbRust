@@ -1,4 +1,4 @@
-use dbrust_core::{Config, Driver};
+use dbrust_core::{Config, Driver, Tls};
 use eframe::egui;
 
 const KEYRING_SERVICE: &str = "dbrust";
@@ -15,6 +15,7 @@ pub struct Profile {
     pub dbname: String,
     pub save_password: bool,
     pub show_all: bool,
+    pub tls: Tls,
 }
 
 impl Default for Profile {
@@ -28,6 +29,7 @@ impl Default for Profile {
             dbname: "postgres".into(),
             save_password: false,
             show_all: true,
+            tls: Tls::Off,
         }
     }
 }
@@ -83,6 +85,7 @@ impl Profile {
             user: self.user.clone(),
             password: password.into(),
             dbname: self.dbname.clone(),
+            tls: self.tls,
         }
     }
 
@@ -150,6 +153,7 @@ pub fn dialog(
                 name: std::mem::take(&mut profile.name),
                 host,
                 save_password: profile.save_password,
+                tls: profile.tls,
                 ..Profile::for_driver(driver)
             };
         }
@@ -229,9 +233,21 @@ pub fn dialog(
                 let db = if profile.driver == Driver::Redis { "DB index" } else { "Database" };
                 field(ui, db, &mut profile.dbname, false);
             });
-            if profile.driver != Driver::Redis {
-                ui.checkbox(&mut profile.show_all, "Show all databases");
-            }
+            ui.horizontal(|ui| {
+                if profile.driver != Driver::Redis {
+                    ui.checkbox(&mut profile.show_all, "Show all databases");
+                }
+                ui.label("SSL / TLS");
+                egui::ComboBox::from_id_salt("conn_tls")
+                    .selected_text(profile.tls.name())
+                    .show_ui(ui, |ui| {
+                        for t in Tls::ALL {
+                            ui.selectable_value(&mut profile.tls, t, t.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text("Require: encrypted, any certificate.\nVerify full: certificate and host name checked.");
+            });
         });
         ui.group(|ui| {
             ui.strong("Authentication");

@@ -18,8 +18,15 @@ pub async fn connect(c: &Config) -> Result<Conn> {
     cfg.database(&c.dbname);
     cfg.application_name("DbRust");
     cfg.authentication(AuthMethod::sql_server(&c.user, &c.password));
-    // ponytail: trusts any server certificate (SQL Server ships self-signed); add a CA option if needed.
-    cfg.trust_cert();
+    // SQL Server always negotiates TLS for the login; Off/Require trust its (usually self-signed) certificate.
+    match c.tls {
+        crate::Tls::Off => cfg.trust_cert(),
+        crate::Tls::Require => {
+            cfg.encryption(tiberius::EncryptionLevel::Required);
+            cfg.trust_cert();
+        }
+        crate::Tls::Verify => cfg.encryption(tiberius::EncryptionLevel::Required),
+    }
     let tcp = TcpStream::connect(cfg.get_addr()).await?;
     tcp.set_nodelay(true)?;
     Ok(Conn(Mutex::new(Client::connect(cfg, tcp.compat_write()).await?)))

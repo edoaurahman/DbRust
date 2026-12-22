@@ -21,7 +21,16 @@ pub async fn connect(c: &Config) -> Result<Conn> {
     if !c.password.is_empty() {
         settings = settings.set_password(&c.password);
     }
-    let info = redis::ConnectionAddr::Tcp(c.host.clone(), c.port)
+    let addr = match c.tls {
+        crate::Tls::Off => redis::ConnectionAddr::Tcp(c.host.clone(), c.port),
+        t => redis::ConnectionAddr::TcpTls {
+            host: c.host.clone(),
+            port: c.port,
+            insecure: t == crate::Tls::Require,
+            tls_params: None,
+        },
+    };
+    let info = addr
         .into_connection_info()?
         .set_redis_settings(settings);
     let client = redis::Client::open(info)?;
