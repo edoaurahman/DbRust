@@ -65,6 +65,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      # Vendored OpenSSL (MongoDB TLS) needs a full Perl; Git Bash's lacks modules.
+      OPENSSL_SRC_PERL: C:/Strawberry/perl/bin/perl.exe
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
