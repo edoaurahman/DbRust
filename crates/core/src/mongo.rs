@@ -141,18 +141,23 @@ impl Conn {
     // ponytail: not atomic (multi-document transactions need a replica set); stops at the first miss.
     pub async fn save(&self, stmts: &[String], miss: impl Fn(usize) -> String) -> Result<()> {
         for (i, s) in stmts.iter().enumerate() {
-            let call = parse_call(s)?;
-            let coll = self.client.database(&call.db.clone().unwrap_or_else(|| self.db.clone())).collection::<Document>(&call.coll);
-            let arg = |i: usize| call.args.get(i).cloned().map_or_else(|| Ok(Document::new()), to_doc);
-            let n = match call.method.as_str() {
-                "updateOne" => coll.update_one(arg(0)?, arg(1)?).await?.matched_count,
-                "deleteOne" => coll.delete_one(arg(0)?).await?.deleted_count,
-                "insertOne" => coll.insert_one(arg(0)?).await.map(|_| 1)?,
-                m => return Err(Error::Other(format!("unexpected save statement: {m}"))),
-            };
-            if n != 1 {
-                return Err(Error::Other(miss(i)));
-            }
+            self.save_one(s, i, &miss).await.map_err(|e| Error::Other(format!("{e} ({i} earlier change(s) already applied)")))?;
+        }
+        Ok(())
+    }
+
+    async fn save_one(&self, s: &str, i: usize, miss: &impl Fn(usize) -> String) -> Result<()> {
+        let call = parse_call(s)?;
+        let coll = self.client.database(&call.db.clone().unwrap_or_else(|| self.db.clone())).collection::<Document>(&call.coll);
+        let arg = |i: usize| call.args.get(i).cloned().map_or_else(|| Ok(Document::new()), to_doc);
+        let n = match call.method.as_str() {
+            "updateOne" => coll.update_one(arg(0)?, arg(1)?).await?.matched_count,
+            "deleteOne" => coll.delete_one(arg(0)?).await?.deleted_count,
+            "insertOne" => coll.insert_one(arg(0)?).await.map(|_| 1)?,
+            m => return Err(Error::Other(format!("unexpected save statement: {m}"))),
+        };
+        if n != 1 {
+            return Err(Error::Other(miss(i)));
         }
         Ok(())
     }

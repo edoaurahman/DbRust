@@ -47,7 +47,7 @@ If you like DBeaver's layout but not its startup time, this is for you.
 | SQL Server | ✅ | ✅ | ✅ |
 | SQLite | ✅ | ✅ | ✅ |
 | MongoDB | ✅ | ✅ mongosh-style `db.users.find({...})` | ✅ |
-| ClickHouse | ✅ | ✅ | — |
+| ClickHouse | ✅ | ✅ | ✅ |
 | Redis | ✅ keys | ✅ commands | — |
 
 ## Screenshots
@@ -90,7 +90,7 @@ scripts/release.sh 0.1.8                     # bump, tag, push; CI builds Linux,
 - `crates/app`: egui UI; tokio runtime on a background thread (`worker`)
 
 ## Roadmap
-ClickHouse data editing · MySQL / MariaDB · macOS notarization. See [CHANGELOG](CHANGELOG.md).
+MySQL / MariaDB · macOS notarization. See [CHANGELOG](CHANGELOG.md).
 Issues and PRs welcome.
 
 ## License

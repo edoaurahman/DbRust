@@ -93,6 +93,8 @@ pub struct Output {
     saving: usize,
     status: String,
     error: bool,
+    /// The driver saves in one transaction (set when a save is sent).
+    pub atomic_save: bool,
     /// Full error text open in a dialog.
     error_open: bool,
 }
@@ -202,7 +204,8 @@ impl Output {
             Err(e) => {
                 self.busy = false;
                 self.error = true;
-                self.status = format!("Save failed, nothing was changed: {e}");
+                // ClickHouse / Mongo have no transaction: their error says what was applied.
+                self.status = if self.atomic_save { format!("Save failed, nothing was changed: {e}") } else { format!("Save failed: {e}") };
             }
         }
     }
@@ -1187,12 +1190,13 @@ fn edit_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, e: &Editing, keys
     }
     let statements = |p: &Pending| p.statements(e.driver, e.schema, e.table, &r.columns, &r.rows, keys).unwrap_or_default();
     let save_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+    let atomic = !matches!(e.driver, Driver::MongoDb | Driver::ClickHouse);
     ui.horizontal(|ui| {
         let save = ui
             .add_enabled(dirty, egui::Button::new(format!("💾 Save ({n})")))
-            .on_hover_text(if e.driver == Driver::MongoDb { "Save all changes, in order (Ctrl+S)" } else { "Save all changes in one transaction (Ctrl+S)" });
+            .on_hover_text(if atomic { "Save all changes in one transaction (Ctrl+S)" } else { "Save all changes, in order (Ctrl+S)" });
         if save.clicked() || (save_key && dirty) {
-            out.saving = n;
+            (out.saving, out.atomic_save) = (n, atomic);
             act = Some(Action::Save(statements(&out.pending)));
         }
         if ui.add_enabled(dirty, egui::Button::new("✖ Cancel")).on_hover_text("Discard all changes").clicked() {
@@ -1233,11 +1237,14 @@ fn edit_bar(ui: &mut egui::Ui, id: egui::Id, out: &mut Output, e: &Editing, keys
         if e.driver == Driver::MongoDb {
             ui.weak("ℹ MongoDB: no multi-document transaction; values keep the cell's JSON type");
         }
+        if e.driver == Driver::ClickHouse {
+            ui.weak("ℹ ClickHouse: no transaction; each change is a mutation that must match exactly one row; sorting-key columns can't be changed");
+        }
     });
     if let Some(sql) = &out.preview {
         let text = sql.join("\n");
         let modal = egui::Modal::new(id.with("preview")).show(ui.ctx(), |ui| {
-            ui.heading(if e.driver == Driver::MongoDb { "Save will run (in order, stops at the first miss)" } else { "Save will run (in one transaction)" });
+            ui.heading(if !atomic { "Save will run (in order, stops at the first miss)" } else { "Save will run (in one transaction)" });
             egui::ScrollArea::both().max_height(400.0).max_width(800.0).show(ui, |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(&text).monospace()).selectable(true));
             });

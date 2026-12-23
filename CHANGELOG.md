@@ -5,6 +5,7 @@
 - SSL/TLS for PostgreSQL, SQL Server, ClickHouse (HTTPS), Redis (rediss) and MongoDB: Off / Require / Verify.
 - SSH tunnel through the system `ssh` client (key or agent auth).
 - MongoDB documents editable in the grid (update / insert / delete by `_id`).
+- ClickHouse rows editable in the grid (ALTER TABLE … UPDATE / DELETE mutations, each must match exactly one row).
 - Script runner: Ctrl+Enter runs the selection or the statement at the caret; Alt+X runs the whole script with one result tab per statement; Cancel stops the query (server-side on PostgreSQL and SQLite).
 - Per-connection query history (⟲ History).
 - DDL tab on tables; navigator actions for create / truncate / drop (opened as a script, never run directly).

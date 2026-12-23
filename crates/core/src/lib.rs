@@ -48,7 +48,7 @@ pub enum Driver {
 impl Driver {
     /// Data grid edits can be saved (see `change_sql`).
     pub fn editable(self) -> bool {
-        matches!(self, Self::Postgres | Self::SqlServer | Self::Sqlite | Self::MongoDb)
+        matches!(self, Self::Postgres | Self::SqlServer | Self::Sqlite | Self::MongoDb | Self::ClickHouse)
     }
 
     pub const ALL: [Driver; 6] = [Self::Postgres, Self::SqlServer, Self::ClickHouse, Self::Redis, Self::MongoDb, Self::Sqlite];
@@ -481,15 +481,24 @@ pub fn change_sql(driver: Driver, schema: &str, table: &str, columns: &[String],
     let target = |verb: String, row: &[Option<String>]| {
         let cond = cond(row);
         match driver {
+            // No row ids and keys aren't unique: a mutation only runs when exactly one row matches.
+            Driver::ClickHouse => format!(
+                "{verb} WHERE {cond} AND (SELECT throwIf(count() <> 1, 'matched 0 or several rows') FROM {from} WHERE {cond}) = 0 \
+                 SETTINGS mutations_sync = 2;"
+            ),
             _ if !keys.is_empty() => format!("{verb} WHERE {cond};"),
             Driver::Postgres => format!("{verb} WHERE ctid = (SELECT ctid FROM {from} WHERE {cond} LIMIT 1);"),
             Driver::SqlServer => format!("{} WHERE {cond};", verb.replacen("UPDATE ", "UPDATE TOP (1) ", 1).replacen("DELETE ", "DELETE TOP (1) ", 1)),
             _ => format!("{verb} WHERE rowid = (SELECT rowid FROM {from} WHERE {cond} LIMIT 1);"),
         }
     };
+    let ch = driver == Driver::ClickHouse;
     Some(match change {
+        Change::Update(row, s) if ch => target(format!("ALTER TABLE {from} UPDATE {}", set(s)), row),
+        Change::Delete(row) if ch => target(format!("ALTER TABLE {from} DELETE"), row),
         Change::Update(row, s) => target(format!("UPDATE {from} SET {}", set(s)), row),
         Change::Delete(row) => target(format!("DELETE FROM {from}"), row),
+        Change::Insert(s) if s.is_empty() && ch => format!("INSERT INTO {from} ({}) VALUES (DEFAULT);", quote_ident(columns.first()?)),
         Change::Insert(s) if s.is_empty() => format!("INSERT INTO {from} DEFAULT VALUES;"),
         Change::Insert(s) => format!(
             "INSERT INTO {from} ({}) VALUES ({});",
@@ -583,6 +592,13 @@ impl Session {
                 c.run(&sql).await.map(|_| ())
             }
             Self::Sqlite(c) => c.save(stmts.to_vec(), miss).await,
+            // No transactions: changes before a failing one stay applied.
+            Self::ClickHouse(c) => {
+                for (i, s) in stmts.iter().enumerate() {
+                    c.run(s).await.map_err(|e| Error::Other(format!("change {}: {e} ({i} earlier change(s) already applied)", i + 1)))?;
+                }
+                Ok(())
+            }
             Self::Mongo(c) => c.save(stmts, miss).await,
             _ => Err(Error::Other(format!("Editing isn't supported for {}", self.driver().name()))),
         }
@@ -923,6 +939,11 @@ mod tests {
         assert_eq!(sql(Driver::Sqlite, &[0], &Change::Insert(vec![(1, None)])).unwrap(), "INSERT INTO \"s\".\"t\" (\"name\") VALUES (NULL);");
         assert_eq!(sql(Driver::Postgres, &[0], &Change::Insert(vec![])).unwrap(), "INSERT INTO \"s\".\"t\" DEFAULT VALUES;");
         assert!(sql(Driver::MongoDb, &[], &upd).is_none());
+        let ch = sql(Driver::ClickHouse, &[0], &upd).unwrap();
+        assert!(ch.starts_with("ALTER TABLE \"s\".\"t\" UPDATE \"name\" = 'o\\'k' WHERE \"id\" = '7' AND (SELECT throwIf(count() <> 1"), "{ch}");
+        assert!(ch.ends_with("SETTINGS mutations_sync = 2;"), "{ch}");
+        assert!(sql(Driver::ClickHouse, &[], &Change::Delete(&row)).unwrap().starts_with("ALTER TABLE \"s\".\"t\" DELETE WHERE toString(\"id\") = '7' AND \"name\" IS NULL"));
+        assert_eq!(sql(Driver::ClickHouse, &[], &Change::Insert(vec![])).unwrap(), "INSERT INTO \"s\".\"t\" (\"id\") VALUES (DEFAULT);");
     }
 
     #[test]
@@ -1006,6 +1027,37 @@ mod tests {
         s.run("DROP TABLE dbrust_t").await.unwrap();
     }
 
+}
+
+/// Grid edits against a live ClickHouse: DBRUST_TEST_CH=host:port:password cargo test clickhouse_edits
+#[cfg(test)]
+#[tokio::test]
+async fn clickhouse_edits() {
+    let Ok(spec) = std::env::var("DBRUST_TEST_CH") else { return };
+    let mut it = spec.splitn(3, ':');
+    let (host, port, password) = (it.next().unwrap(), it.next().unwrap().parse().unwrap(), it.next().unwrap_or(""));
+    let c = Config { driver: Driver::ClickHouse, host: host.into(), port, user: "default".into(), password: password.into(), dbname: "default".into(), ..Default::default() };
+    let s = connect(&c).await.unwrap();
+    s.run("DROP TABLE IF EXISTS dbrust_e").await.unwrap();
+    s.run("CREATE TABLE dbrust_e (id UInt32, name String, score Nullable(Float64), tags Array(String)) ENGINE = MergeTree ORDER BY id").await.unwrap();
+    s.run("INSERT INTO dbrust_e VALUES (1, 'a', NULL, ['x']), (2, 'b', 1.5, []), (2, 'b', 1.5, [])").await.unwrap();
+    let cols: Vec<String> = ["id", "name", "score", "tags"].map(String::from).into();
+    let sql = |keys: &[usize], c: &Change| change_sql(Driver::ClickHouse, "default", "dbrust_e", &cols, keys, c).unwrap();
+    let r1 = [Some("1".to_string()), Some("a".into()), None, Some("['x']".into())];
+    let dup = [Some("2".to_string()), Some("b".into()), Some("1.5".into()), Some("[]".into())];
+    // Duplicate rows: refused, nothing changed.
+    let err = s.save(&[sql(&[], &Change::Delete(&dup))]).await.unwrap_err();
+    assert!(err.to_string().contains("change 1") && err.to_string().contains("matched 0 or several rows"), "{err}");
+    let upd = sql(&[], &Change::Update(&r1, vec![(1, Some("it's")), (2, Some("2.25")), (3, Some("['y','z']"))]));
+    let ins = sql(&[0], &Change::Insert(vec![(0, Some("3")), (1, Some("new"))]));
+    s.save(&[upd, ins]).await.unwrap();
+    let after = s.run("SELECT id, name, score, tags FROM dbrust_e ORDER BY id, name").await.unwrap().rows;
+    assert_eq!(after[0], vec![Some("1".into()), Some("it's".into()), Some("2.25".into()), Some("['y','z']".into())]);
+    assert_eq!(after.len(), 4);
+    let r3 = [Some("3".to_string()), Some("new".into()), None, Some("[]".into())];
+    s.save(&[sql(&[0], &Change::Delete(&r3))]).await.unwrap();
+    assert_eq!(s.run("SELECT count() FROM dbrust_e").await.unwrap().rows[0][0].as_deref(), Some("3"));
+    s.run("DROP TABLE dbrust_e").await.unwrap();
 }
 
 /// TLS against a live server with a self-signed certificate:
