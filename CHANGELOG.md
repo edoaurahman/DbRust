@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.8 — 2026-12-23
 
 - SSL/TLS for PostgreSQL, SQL Server, ClickHouse (HTTPS), Redis (rediss) and MongoDB: Off / Require / Verify.
 - SSH tunnel through the system `ssh` client (key or agent auth).
