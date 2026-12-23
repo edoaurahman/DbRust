@@ -207,6 +207,7 @@ mod tests {
         // `REFERENCES users` without a column resolves to its primary key.
         assert_eq!(posts.columns[1].fk, Some(("users".into(), "id".into())));
         assert!(er.iter().find(|t| t.name == "users").unwrap().columns[0].pk);
+        drop(s); // Windows can't delete an open file
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
