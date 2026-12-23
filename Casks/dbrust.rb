@@ -3,7 +3,7 @@
 # version + sha256 are set by scripts/release.sh on each release.
 cask "dbrust" do
   version "0.1.8"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000" # set by scripts/release.sh
+  sha256 "25e620a28b4ed16441e4732f45f92a435968435dd90f0b548594498946347a4d"
 
   url "https://github.com/edoaurahman/DbRust/releases/download/v#{version}/DbRust-#{version}-macos-universal.zip"
   name "DbRust"
